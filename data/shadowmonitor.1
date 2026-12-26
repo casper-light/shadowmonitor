@@ -1,0 +1,60 @@
+.TH SHADOWMONITOR 1 "December 2026" "ShadowMonitor 1.0.0" "User commands"
+.SH NAME
+shadowmonitor \- system monitor for Arch Linux
+.SH SYNOPSIS
+.B shadowmonitor
+[\fB\-\-dump\fR]
+[\fB\-\-version\fR]
+[\fB\-\-help\fR]
+.SH DESCRIPTION
+ShadowMonitor is a desktop system monitor. It reads processes, CPU, memory,
+disks, network, temperatures, connections, systemd services, and XDG autostart
+entries, and keeps about 30 minutes of samples in memory.
+.PP
+Ending a process checks that the PID still belongs to the same start time
+before the signal is sent. Service names are checked before they are passed
+to
+.BR systemctl (1).
+Stopping a few session-critical system units is refused.
+.SH OPTIONS
+.TP
+.B \-\-dump
+Sample twice and print a short summary. Does not open a window.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.B \-\-help
+Print usage and exit.
+.SH KEYBOARD
+.TP
+.B Ctrl+1 … Ctrl+9
+Switch between Processes, Performance, Services, Startup, Connections, History, Components, Settings, and About.
+.TP
+.B Ctrl+F
+Focus the search field.
+.TP
+.B Delete
+Ask the selected process to exit (SIGTERM).
+.TP
+.B Shift+Delete
+Kill the selected process (SIGKILL).
+.TP
+.B Enter
+Show details for the selected process.
+.TP
+.B F5
+Take a sample immediately.
+.TP
+.B Ctrl+.
+Pause or resume interface updates.
+.TP
+.B Ctrl+Q
+Quit.
+.SH FILES
+.TP
+.B ~/.config/autostart/
+User autostart overrides written when a startup entry is enabled or disabled.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR top (1)

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=ShadowMonitor
+GenericName=System Monitor
+Comment=Watch processes, performance, connections, and services
+Exec=shadowmonitor
+Icon=shadowmonitor
+Terminal=false
+Type=Application
+Categories=System;Monitor;
+Keywords=task manager;process;cpu;memory;network;systemd;
+StartupNotify=true
+StartupWMClass=dev.shadowmonitor.ShadowMonitor
