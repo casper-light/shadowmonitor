@@ -86,6 +86,10 @@ impl ServicePage {
             ("Start", "win.service-start"),
             ("Stop", "win.service-stop"),
             ("Restart", "win.service-restart"),
+            ("Reload", "win.service-reload"),
+            ("Enable", "win.service-enable"),
+            ("Disable", "win.service-disable"),
+            ("View logs…", "win.service-logs"),
         ]);
         service_view.set_vexpand(true);
         service_view.set_show_row_separators(false);

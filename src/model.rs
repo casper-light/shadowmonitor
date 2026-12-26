@@ -7,6 +7,39 @@ use std::sync::Arc;
 
 pub const HISTORY_CAP: usize = 1800;
 
+#[derive(Clone, Debug, Default)]
+pub struct CpuInfo {
+    pub physical_cores: usize,
+    pub cur_mhz: Option<f32>,
+    pub base_mhz: Option<f32>,
+    pub max_mhz: Option<f32>,
+    pub governor: String,
+    pub driver: String,
+    pub caches: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SwapDevice {
+    pub name: String,
+    pub total: u64,
+    pub used: u64,
+    pub is_zram: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemInfo {
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+    pub buffers: u64,
+    pub cached: u64,
+    pub slab: u64,
+    pub shmem: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub swaps: Vec<SwapDevice>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CoreSample {
     pub name: String,
@@ -16,8 +49,22 @@ pub struct CoreSample {
 #[derive(Clone, Debug)]
 pub struct DiskSample {
     pub name: String,
+    pub model: String,
+    pub capacity: u64,
+    pub rotational: Option<bool>,
     pub read_bps: f64,
     pub write_bps: f64,
+    pub read_total: u64,
+    pub write_total: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FsSample {
+    pub mount: String,
+    pub fstype: String,
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +77,12 @@ pub struct NetSample {
     pub detail: String,
     pub rx_bps: f64,
     pub tx_bps: f64,
+    pub rx_total: u64,
+    pub tx_total: u64,
+    pub speed_mbps: Option<u32>,
+    pub mtu: Option<u32>,
+    pub driver: String,
+    pub addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,22 +92,71 @@ pub struct TempSample {
 }
 
 #[derive(Clone, Debug)]
+pub struct FanSample {
+    pub label: String,
+    pub rpm: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct VoltageSample {
+    pub label: String,
+    pub volts: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PowerSample {
+    pub label: String,
+    pub watts: f32,
+}
+
+#[derive(Clone, Debug)]
 pub struct GpuSample {
     pub name: String,
+    pub driver: String,
+    pub pci_slot: String,
     /// Busiest engine, 0–100. `None` only when the machine has no measurable GPU.
     pub busy: Option<f32>,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
     /// Actual render clock. `Some(0)` means the clock is gated.
     pub clock_mhz: Option<u32>,
+    pub power_watts: Option<f32>,
+    pub engines: Vec<(&'static str, f32)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NpuSample {
+    pub name: String,
+    pub driver: String,
+    pub pci_slot: String,
+    pub busy: Option<f32>,
+    pub freq_mhz: Option<u32>,
+    pub max_freq_mhz: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct BatterySample {
     pub name: String,
+    pub model: String,
     pub percent: f32,
     pub status: String,
     pub watts: Option<f32>,
+    pub voltage_v: Option<f32>,
+    pub health_pct: Option<f32>,
+    pub cycles: Option<u32>,
+    pub energy_now_wh: Option<f32>,
+    pub energy_full_wh: Option<f32>,
+    pub energy_design_wh: Option<f32>,
+    pub eta_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UserSummary {
+    pub user: String,
+    pub processes: usize,
+    pub cpu: f32,
+    pub rss: u64,
+    pub logged_in: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +173,10 @@ pub struct ProcessRow {
     pub threads: i32,
     pub cpu: f32,
     pub rss: u64,
+    pub pss: Option<u64>,
     pub vsz: u64,
+    pub open_fds: u32,
+    pub cgroup: String,
     pub read_bps: f64,
     pub write_bps: f64,
     /// Combined send and receive rate for sockets owned by this process.
@@ -128,6 +233,7 @@ pub struct Snapshot {
     pub kernel: String,
     pub arch: String,
     pub cpu_model: String,
+    pub cpu_info: CpuInfo,
     pub logical_cpus: usize,
     pub uptime_secs: u64,
     pub load: [f64; 3],
@@ -139,19 +245,26 @@ pub struct Snapshot {
     pub mem_cached: u64,
     pub swap_total: u64,
     pub swap_used: u64,
+    pub mem: MemInfo,
     pub open_fds: u64,
     pub psi_cpu: f32,
     pub psi_mem: f32,
     pub psi_io: f32,
     pub disks: Vec<DiskSample>,
+    pub filesystems: Vec<FsSample>,
     pub nets: Vec<NetSample>,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
     pub temps: Vec<TempSample>,
+    pub fans: Vec<FanSample>,
+    pub voltages: Vec<VoltageSample>,
+    pub powers: Vec<PowerSample>,
     pub gpus: Vec<GpuSample>,
+    pub npus: Vec<NpuSample>,
     pub battery: Option<BatterySample>,
+    pub users: Vec<UserSummary>,
     pub processes: Vec<ProcessRow>,
     pub connections: Vec<ConnRow>,
     pub services: Vec<ServiceRow>,
@@ -167,6 +280,7 @@ impl Snapshot {
             kernel: String::new(),
             arch: std::env::consts::ARCH.to_string(),
             cpu_model: String::new(),
+            cpu_info: CpuInfo::default(),
             logical_cpus: 1,
             uptime_secs: 0,
             load: [0.0; 3],
@@ -178,19 +292,26 @@ impl Snapshot {
             mem_cached: 0,
             swap_total: 0,
             swap_used: 0,
+            mem: MemInfo::default(),
             open_fds: 0,
             psi_cpu: 0.0,
             psi_mem: 0.0,
             psi_io: 0.0,
             disks: Vec::new(),
+            filesystems: Vec::new(),
             nets: Vec::new(),
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
             net_rx_bps: 0.0,
             net_tx_bps: 0.0,
             temps: Vec::new(),
+            fans: Vec::new(),
+            voltages: Vec::new(),
+            powers: Vec::new(),
             gpus: Vec::new(),
+            npus: Vec::new(),
             battery: None,
+            users: Vec::new(),
             processes: Vec::new(),
             connections: Vec::new(),
             services: Vec::new(),

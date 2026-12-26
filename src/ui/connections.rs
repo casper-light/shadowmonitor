@@ -12,12 +12,15 @@ use crate::ui::objects::ConnObject;
 
 struct FilterState {
     query: String,
+    /// 0 all, 1 established, 2 listening.
+    state_mode: u8,
 }
 
 pub struct ConnectionPage {
     pub root: gtk4::Box,
     pub search: gtk4::SearchEntry,
     pub toolbar: gtk4::Box,
+    pub state_filter: gtk4::DropDown,
     store: gio::ListStore,
     by_key: RefCell<HashMap<String, ConnObject>>,
     selection: SingleSelection,
@@ -26,23 +29,35 @@ pub struct ConnectionPage {
 impl ConnectionPage {
     pub fn new() -> Self {
         let store = gio::ListStore::new::<ConnObject>();
-        let state = Rc::new(RefCell::new(FilterState { query: String::new() }));
+        let state = Rc::new(RefCell::new(FilterState {
+            query: String::new(),
+            state_mode: 0,
+        }));
         let filter_state = Rc::clone(&state);
         let filter = CustomFilter::new(move |object| {
             let Some(row) = object.downcast_ref::<ConnObject>() else {
                 return false;
             };
-            let query = filter_state.borrow().query.clone();
+            let current = filter_state.borrow();
+            let state_ok = match current.state_mode {
+                1 => row.state() == "ESTABLISHED",
+                2 => row.state() == "LISTEN",
+                _ => true,
+            };
+            if !state_ok {
+                return false;
+            }
+            let query = current.query.as_str();
             if query.is_empty() {
                 return true;
             }
             let pid = if row.pid() > 0 { row.pid().to_string() } else { String::new() };
-            row.proto().to_lowercase().contains(&query)
-                || row.local().to_lowercase().contains(&query)
-                || row.remote().to_lowercase().contains(&query)
-                || row.state().to_lowercase().contains(&query)
-                || row.process().to_lowercase().contains(&query)
-                || pid.contains(&query)
+            row.proto().to_lowercase().contains(query)
+                || row.local().to_lowercase().contains(query)
+                || row.remote().to_lowercase().contains(query)
+                || row.state().to_lowercase().contains(query)
+                || row.process().to_lowercase().contains(query)
+                || pid.contains(query)
         });
         let filter_model = FilterListModel::new(Some(store.clone()), Some(filter.clone()));
         let view = gtk4::ColumnView::new(None::<SingleSelection>);
@@ -67,6 +82,14 @@ impl ConnectionPage {
         view.set_hexpand(true);
         view.set_show_row_separators(false);
 
+        let state_filter = gtk4::DropDown::from_strings(&["All states", "Established", "Listening"]);
+        let state_for_drop = Rc::clone(&state);
+        let filter_for_drop = filter.clone();
+        state_filter.connect_selected_notify(move |dropdown| {
+            state_for_drop.borrow_mut().state_mode = dropdown.selected() as u8;
+            filter_for_drop.changed(gtk4::FilterChange::Different);
+        });
+
         let search = gtk4::SearchEntry::new();
         search.set_placeholder_text(Some("Port, address or process, e.g. 8080"));
         search.set_visible(false);
@@ -78,6 +101,7 @@ impl ConnectionPage {
 
         let toolbar = gtk4::Box::new(Orientation::Horizontal, 8);
         toolbar.add_css_class("toolbar");
+        toolbar.append(&state_filter);
         toolbar.append(&search);
         let toolbar_keep = toolbar.clone();
         let scroll = gtk4::ScrolledWindow::new();
@@ -94,6 +118,7 @@ impl ConnectionPage {
             root,
             search,
             toolbar: toolbar_keep,
+            state_filter,
             store,
             by_key: RefCell::new(HashMap::new()),
             selection,

@@ -23,6 +23,7 @@ pub struct HistoryPage {
     pub root: gtk4::Box,
     range: Rc<Cell<usize>>,
     marker: Rc<Cell<Option<usize>>>,
+    dark: Rc<Cell<bool>>,
     hist: Rc<RefCell<HistSnapshot>>,
     plot: DrawingArea,
     chips: Vec<(gtk4::ToggleButton, gtk4::Label)>,
@@ -34,6 +35,7 @@ impl HistoryPage {
     pub fn new() -> Self {
         let range = Rc::new(Cell::new(300usize));
         let metric = Rc::new(Cell::new(0u8));
+        let dark = Rc::new(Cell::new(true));
         let hist = Rc::new(RefCell::new(HistSnapshot::empty()));
 
         let names = ["CPU", "Memory", "Disk", "Network", "GPU", "Battery", "Swap"];
@@ -72,6 +74,10 @@ impl HistoryPage {
             range_set.set(RANGES.get(dropdown.selected() as usize).copied().unwrap_or(300));
         });
         chip_row.append(&dropdown);
+        let export = gtk4::Button::with_label("Export CSV");
+        export.add_css_class("tool");
+        export.set_action_name(Some("win.export-csv"));
+        chip_row.append(&export);
 
         let plot = DrawingArea::new();
         plot.add_css_class("plot");
@@ -80,6 +86,7 @@ impl HistoryPage {
         let hist_draw = Rc::clone(&hist);
         let range_draw = Rc::clone(&range);
         let metric_draw = Rc::clone(&metric);
+        let dark_draw = Rc::clone(&dark);
         let marker = Rc::new(Cell::new(None::<usize>));
         let marker_draw = Rc::clone(&marker);
         plot.set_draw_func(move |_, cr, width, height| {
@@ -94,9 +101,10 @@ impl HistoryPage {
                 6 => (tail(&hist.swap, take), SWAP, Some(100.0)),
                 _ => (tail(&hist.cpu, take), CPU, Some(100.0)),
             };
-            spark::plot(cr, width, height, &series, ceiling, color, true);
+            let is_dark = dark_draw.get();
+            spark::plot(cr, width, height, &series, ceiling, color, is_dark);
             if let Some(index) = marker_draw.get() {
-                spark::marker(cr, width, height, index, series.len());
+                spark::marker(cr, width, height, index, series.len(), is_dark);
             }
         });
         let motion = gtk4::EventControllerMotion::new();
@@ -175,7 +183,32 @@ impl HistoryPage {
             plot_range.queue_draw();
         });
 
-        Self { root, range, marker, hist, plot, chips, tops, detail }
+        Self { root, range, marker, dark, hist, plot, chips, tops, detail }
+    }
+
+    pub fn set_dark(&self, dark: bool) {
+        self.dark.set(dark);
+        self.plot.queue_draw();
+    }
+
+    pub fn export_csv(&self) -> String {
+        let hist = self.hist.borrow();
+        let mut csv = String::from("index,cpu_pct,mem_pct,swap_pct,disk_read_bps,disk_write_bps,net_rx_bps,net_tx_bps,gpu_pct,battery_pct\n");
+        for i in 0..hist.len() {
+            csv.push_str(&format!(
+                "{i},{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}\n",
+                hist.cpu.get(i).copied().unwrap_or(0.0),
+                hist.mem.get(i).copied().unwrap_or(0.0),
+                hist.swap.get(i).copied().unwrap_or(0.0),
+                hist.disk_r.get(i).copied().unwrap_or(0.0),
+                hist.disk_w.get(i).copied().unwrap_or(0.0),
+                hist.net_rx.get(i).copied().unwrap_or(0.0),
+                hist.net_tx.get(i).copied().unwrap_or(0.0),
+                hist.gpu.get(i).copied().unwrap_or(-1.0),
+                hist.bat.get(i).copied().unwrap_or(-1.0),
+            ));
+        }
+        csv
     }
 
     pub fn update(&self, hist: &HistSnapshot) {

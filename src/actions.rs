@@ -58,14 +58,73 @@ pub fn read_start_ticks(pid: i32) -> Result<u64, String> {
         .ok_or_else(|| "Could not read the process start time.".to_string())
 }
 
+pub fn set_affinity_if_same_process(pid: i32, start_ticks: u64, cpus: &[usize]) -> Result<(), String> {
+    if cpus.is_empty() {
+        return Err("Select at least one CPU core.".into());
+    }
+    if pid <= 1 {
+        return Err("PID 1 is not a target ShadowMonitor will modify.".into());
+    }
+    let current = read_start_ticks(pid)?;
+    if current != start_ticks {
+        return Err("That process has already exited, or its PID was reused.".into());
+    }
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::CPU_ZERO(&mut set);
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+    }
+    let rc = unsafe { libc::sched_setaffinity(pid, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error().to_string())
+    }
+}
+
+pub fn read_affinity(pid: i32) -> Result<Vec<usize>, String> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::sched_getaffinity(pid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    if rc != 0 {
+        return Err(Error::last_os_error().to_string());
+    }
+    let mut cpus = Vec::new();
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        if unsafe { libc::CPU_ISSET(cpu, &set) } {
+            cpus.push(cpu);
+        }
+    }
+    Ok(cpus)
+}
+
+pub fn process_open_files(pid: i32, limit: usize) -> Result<Vec<String>, String> {
+    let dir = fs::read_dir(format!("/proc/{pid}/fd")).map_err(|err| err.to_string())?;
+    let mut items = Vec::new();
+    for entry in dir.flatten() {
+        if items.len() >= limit {
+            break;
+        }
+        let fd = entry.file_name().to_string_lossy().to_string();
+        if let Ok(target) = fs::read_link(entry.path()) {
+            items.push(format!("{fd:>4}  {}", target.to_string_lossy()));
+        }
+    }
+    items.sort();
+    Ok(items)
+}
+
 pub fn systemctl(user_unit: bool, verb: &str, unit: &str) -> Result<(), String> {
-    if !matches!(verb, "start" | "stop" | "restart") {
+    if !matches!(verb, "start" | "stop" | "restart" | "reload" | "enable" | "disable") {
         return Err("Unsupported service action.".into());
     }
     if !validate_unit_name(unit) {
         return Err("That unit name is not usable.".into());
     }
-    if !user_unit && is_protected_unit(unit) && verb != "restart" {
+    if !user_unit && is_protected_unit(unit) && matches!(verb, "stop" | "disable" | "start") {
         return Err(format!("{unit} keeps the session running. ShadowMonitor will not {verb} it."));
     }
     let mut command = Command::new("systemctl");
@@ -87,6 +146,30 @@ pub fn systemctl(user_unit: bool, verb: &str, unit: &str) -> Result<(), String> 
         } else {
             Err(message)
         }
+    }
+}
+
+pub fn service_logs(user_unit: bool, unit: &str, lines: usize) -> Result<String, String> {
+    if !validate_unit_name(unit) {
+        return Err("That unit name is not usable.".into());
+    }
+    let count = lines.clamp(10, 500).to_string();
+    let mut command = Command::new("journalctl");
+    if user_unit {
+        command.arg("--user");
+    }
+    command.args(["-u", unit, "-n", &count, "--no-pager"]);
+    let output = command.output().map_err(|err| {
+        format!("Could not run journalctl ({err}). Install systemd and make sure it is on PATH.")
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stdout.is_empty() {
+        Ok(stdout)
+    } else if !stderr.is_empty() {
+        Err(stderr)
+    } else {
+        Ok("No journal entries for this unit.".to_string())
     }
 }
 
@@ -236,10 +319,18 @@ mod tests {
         let err = systemctl(false, "start", "dbus.service").unwrap_err();
         assert!(err.contains("will not start"));
         let err = systemctl(false, "disable", "systemd-logind.service").unwrap_err();
+        assert!(err.contains("will not disable"));
+        let err = systemctl(false, "mask", "systemd-logind.service").unwrap_err();
         assert!(err.contains("Unsupported"));
         let err = systemctl(false, "stop", "not a unit").unwrap_err();
         assert!(err.contains("not usable"));
         let err = systemctl(true, "stop", "../evil.service").unwrap_err();
         assert!(err.contains("not usable"));
+        let err = service_logs(false, "../evil.service", 50).unwrap_err();
+        assert!(err.contains("not usable"));
+        let err = set_affinity_if_same_process(1, 0, &[0]).unwrap_err();
+        assert!(err.contains("PID 1"));
+        let err = set_affinity_if_same_process(2, 0, &[]).unwrap_err();
+        assert!(err.contains("at least one CPU"));
     }
 }

@@ -8,6 +8,17 @@ use std::net::Ipv6Addr;
 /// 0 render, 1 copy, 2 video-enhance, 3 compute, 4 encode, 5 video/decode, 6 other.
 pub const GPU_ENGINES: usize = 8;
 
+pub const ENGINE_NAMES: [&str; GPU_ENGINES] = [
+    "Render",
+    "Copy",
+    "Video enhance",
+    "Compute",
+    "Encode",
+    "Video",
+    "Other",
+    "Reserved",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuTimes {
     pub user: u64,
@@ -565,6 +576,262 @@ fn pids_from_ss(line: &str) -> Vec<i32> {
     pids
 }
 
+pub fn parse_smaps_rollup_pss_kb(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSwap {
+    pub name: String,
+    pub kind: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub is_zram: bool,
+}
+
+pub fn parse_swaps(text: &str) -> Vec<ParsedSwap> {
+    let mut swaps = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(kind), Some(size_kb), Some(used_kb)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(size_kb) = size_kb.parse::<u64>() else {
+            continue;
+        };
+        let Ok(used_kb) = used_kb.parse::<u64>() else {
+            continue;
+        };
+        let is_zram = name.contains("zram");
+        swaps.push(ParsedSwap {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            total_bytes: size_kb.saturating_mul(1024),
+            used_bytes: used_kb.saturating_mul(1024),
+            is_zram,
+        });
+    }
+    swaps
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedMount {
+    pub source: String,
+    pub mount: String,
+    pub fstype: String,
+}
+
+/// Real block/network filesystems from `/proc/mounts`, deduplicated by source.
+pub fn parse_real_mounts(text: &str) -> Vec<ParsedMount> {
+    const SKIP_FS: &[&str] = &[
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "tmpfs",
+        "securityfs",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "efivarfs",
+        "bpf",
+        "tracefs",
+        "debugfs",
+        "hugetlbfs",
+        "mqueue",
+        "configfs",
+        "fusectl",
+        "autofs",
+        "overlay",
+        "squashfs",
+        "nsfs",
+        "ramfs",
+        "binfmt_misc",
+        "fuse.portal",
+        "fuse.gvfsd-fuse",
+    ];
+    let mut out = Vec::new();
+    let mut seen_mounts = Vec::new();
+    let mut seen_sources = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(source), Some(mount), Some(fstype)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if SKIP_FS.contains(&fstype) {
+            continue;
+        }
+        if !source.starts_with('/') {
+            continue;
+        }
+        if source.starts_with("/dev/loop") {
+            continue;
+        }
+        let mount = unescape_mount(mount);
+        if mount.starts_with("/boot/efi") && mount.len() > 9 {
+            continue;
+        }
+        if seen_mounts.contains(&mount) {
+            continue;
+        }
+        // Keep distinct subvolume mounts like / and /home only if mountpoint differs from source root;
+        // deduplicate identical bind mounts onto the same source unless it's a btrfs root/home split.
+        if fstype != "btrfs" && seen_sources.contains(&source.to_string()) {
+            continue;
+        }
+        if fstype == "btrfs" && !matches!(mount.as_str(), "/" | "/home" | "/var" | "/var/log" | "/.snapshots") && seen_sources.contains(&source.to_string()) {
+            continue;
+        }
+        seen_mounts.push(mount.clone());
+        seen_sources.push(source.to_string());
+        out.push(ParsedMount {
+            source: source.to_string(),
+            mount,
+            fstype: fstype.to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.mount.cmp(&b.mount));
+    out
+}
+
+fn unescape_mount(input: &str) -> String {
+    input
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Parse `ip -o addr show` lines into `(iface, [cidr...])`.
+pub fn parse_ip_addrs(text: &str) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1];
+        let family = parts[2];
+        if !matches!(family, "inet" | "inet6") {
+            continue;
+        }
+        let addr = parts[3];
+        if addr.starts_with("127.") || addr.starts_with("::1") || addr.starts_with("fe80:") {
+            continue;
+        }
+        let entry = map.entry(iface.to_string()).or_default();
+        if !entry.contains(&addr.to_string()) {
+            entry.push(addr.to_string());
+        }
+    }
+    map
+}
+
+/// Parse a CPU list string such as `"0-3,6,8-9"` into sorted unique CPU indices.
+pub fn parse_cpulist(text: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter at least one CPU core (e.g. 0-3 or 0,2).".into());
+    }
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let s: usize = start.trim().parse().map_err(|_| format!("Invalid CPU index: {start}"))?;
+            let e: usize = end.trim().parse().map_err(|_| format!("Invalid CPU index: {end}"))?;
+            if s > e || e >= 1024 {
+                return Err(format!("Invalid CPU range: {part}"));
+            }
+            for cpu in s..=e {
+                if !out.contains(&cpu) {
+                    out.push(cpu);
+                }
+            }
+        } else {
+            let cpu: usize = part.parse().map_err(|_| format!("Invalid CPU index: {part}"))?;
+            if cpu >= 1024 {
+                return Err(format!("CPU index out of range: {cpu}"));
+            }
+            if !out.contains(&cpu) {
+                out.push(cpu);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("Enter at least one CPU core.".into());
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Format sorted CPU indices compactly as `"0-3,6,8-9"`.
+pub fn format_cpulist(cpus: &[usize]) -> String {
+    if cpus.is_empty() {
+        return String::new();
+    }
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut end = start;
+    for &cpu in &sorted[1..] {
+        if cpu == end + 1 {
+            end = cpu;
+        } else {
+            ranges.push(if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            });
+            start = cpu;
+            end = cpu;
+        }
+    }
+    ranges.push(if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    });
+    ranges.join(",")
+}
+
+pub fn shorten_cgroup(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let path = line.rsplit_once(':').map(|(_, rest)| rest).unwrap_or(line);
+    if path.is_empty() {
+        "—".to_string()
+    } else {
+        path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(path).to_string()
+    }
+}
+
+pub fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +1005,50 @@ drm-memory-gtt: 1 MiB
         assert_eq!(client.engines_ns[0], 250_000_000);
         assert_eq!(client.engines_ns[1], 1000);
         assert_eq!(client.resident, 8 * 1024 * 1024 + 1024 * 1024);
+    }
+
+    #[test]
+    fn parses_swaps_mounts_and_pss() {
+        let swaps = parse_swaps(
+            "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t8388604\t1024\t100\n",
+        );
+        assert_eq!(swaps.len(), 1);
+        assert!(swaps[0].is_zram);
+        assert_eq!(swaps[0].used_bytes, 1024 * 1024);
+
+        let mounts = parse_real_mounts(
+            "proc /proc proc rw 0 0\n\
+             /dev/nvme0n1p2 / btrfs rw 0 0\n\
+             /dev/nvme0n1p2 /home btrfs rw 0 0\n\
+             /dev/nvme0n1p1 /boot vfat rw 0 0\n\
+             tmpfs /tmp tmpfs rw 0 0\n\
+             /dev/loop0 /snap/x squashfs ro 0 0\n",
+        );
+        let paths: Vec<&str> = mounts.iter().map(|m| m.mount.as_str()).collect();
+        assert_eq!(paths, vec!["/", "/boot", "/home"]);
+        assert_eq!(parse_smaps_rollup_pss_kb("Rss: 2048 kB\nPss: 1024 kB\n"), Some(1024));
+    }
+
+    #[test]
+    fn parses_cpulist_and_ip_addrs() {
+        let cpus = parse_cpulist("0-2, 5, 8-9").unwrap();
+        assert_eq!(cpus, vec![0, 1, 2, 5, 8, 9]);
+        assert_eq!(format_cpulist(&cpus), "0-2,5,8-9");
+        assert!(parse_cpulist("").is_err());
+        assert!(parse_cpulist("5-2").is_err());
+
+        let ips = parse_ip_addrs(
+            "1: lo    inet 127.0.0.1/8 scope host lo\n\
+             2: wlan0 inet 192.0.2.42/24 brd 192.0.2.255 scope global wlan0\n\
+             2: wlan0 inet6 fe80::1/64 scope link\n\
+             2: wlan0 inet6 2001:db8::42/64 scope global\n",
+        );
+        assert_eq!(ips.get("lo"), None);
+        assert_eq!(
+            ips.get("wlan0").unwrap(),
+            &vec!["192.0.2.42/24".to_string(), "2001:db8::42/64".to_string()]
+        );
+        assert_eq!(shorten_cgroup("0::/user.slice/app-firefox.scope\n"), "app-firefox.scope");
+        assert_eq!(json_escape("a\"b\nc"), "a\\\"b\\nc");
     }
 }

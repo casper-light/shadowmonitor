@@ -3,25 +3,28 @@
 //! The sampler thread never touches GTK. It publishes an immutable snapshot
 //! the interface clones by `Arc`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::format::state_label;
 use crate::model::{
-    BatterySample, ConnRow, CoreSample, DiskSample, GpuSample, HistSnapshot, NetSample, ProcessRow,
-    Publish, ServiceRow, Snapshot, TempSample, TopAt, HISTORY_CAP,
+    BatterySample, ConnRow, CoreSample, CpuInfo, DiskSample, FanSample, FsSample, GpuSample,
+    HistSnapshot, MemInfo, NetSample, NpuSample, PowerSample, ProcessRow, Publish, ServiceRow,
+    Snapshot, SwapDevice, TempSample, TopAt, UserSummary, VoltageSample, HISTORY_CAP,
 };
 use crate::parse::{
     busiest_engine, cpu_util, display_name, engine_percents, iface_connected, is_whole_disk,
-    parse_cpu_line, parse_diskstats_line, parse_drm_fdinfo, parse_loadavg, parse_meminfo_kb,
-    parse_netdev_line, parse_proc_stat, parse_psi_avg10, parse_socket_line, parse_ss_byte_totals,
-    CpuTimes, GPU_ENGINES,
+    json_escape, parse_cpu_line, parse_diskstats_line, parse_drm_fdinfo, parse_ip_addrs,
+    parse_loadavg, parse_meminfo_kb, parse_netdev_line, parse_proc_stat, parse_psi_avg10,
+    parse_real_mounts, parse_smaps_rollup_pss_kb, parse_socket_line, parse_ss_byte_totals,
+    parse_swaps, shorten_cgroup, CpuTimes, ENGINE_NAMES, GPU_ENGINES,
 };
 use crate::startup::collect_startup;
 
@@ -145,15 +148,24 @@ pub struct Sampler {
     nets: HashMap<String, (u64, u64)>,
     /// SSID cache so `iw` is not spawned on every sample.
     ssids: HashMap<String, (Instant, String)>,
+    ip_cache: Option<(Instant, HashMap<String, Vec<String>>)>,
+    npu_busy_prev: HashMap<String, u64>,
+    logged_users: HashSet<String>,
+    filesystems: Vec<FsSample>,
     users: HashMap<u32, String>,
     services: Vec<ServiceRow>,
     startup: Vec<crate::model::StartupRow>,
     service_ttl: u8,
     startup_ttl: u8,
+    fs_ttl: u8,
+    who_ttl: u8,
+    use_pss: bool,
     hist: HistBuilder,
     hostname: String,
     kernel: String,
     cpu_model: String,
+    cpu_caches: Vec<(String, String)>,
+    physical_cores: usize,
     my_uid: u32,
 }
 
@@ -170,22 +182,38 @@ impl Sampler {
             disks: HashMap::new(),
             nets: HashMap::new(),
             ssids: HashMap::new(),
+            ip_cache: None,
+            npu_busy_prev: HashMap::new(),
+            logged_users: HashSet::new(),
+            filesystems: Vec::new(),
             users: HashMap::new(),
             services: Vec::new(),
             startup: Vec::new(),
             service_ttl: 0,
             startup_ttl: 0,
+            fs_ttl: 0,
+            who_ttl: 0,
+            use_pss: false,
             hist: HistBuilder::new(),
             hostname: read_trim("/proc/sys/kernel/hostname"),
             kernel: read_trim("/proc/sys/kernel/osrelease"),
             cpu_model: read_cpu_model(),
+            cpu_caches: read_cpu_caches(),
+            physical_cores: read_physical_cores(),
             my_uid: unsafe { libc::getuid() },
         }
+    }
+
+    pub fn set_use_pss(&mut self, use_pss: bool) {
+        self.use_pss = use_pss;
     }
 
     pub fn refresh_aux(&mut self) {
         self.service_ttl = 0;
         self.startup_ttl = 0;
+        self.fs_ttl = 0;
+        self.who_ttl = 0;
+        self.ip_cache = None;
     }
 
     pub fn sample(&mut self) -> (Snapshot, HistSnapshot) {
@@ -194,8 +222,14 @@ impl Sampler {
         let have_delta = dt > 0.02;
 
         let (cpu_total, cores) = self.read_cpu(have_delta);
-        let (mem_total, mem_used, mem_available, swap_total, swap_used, mem_cached) = read_memory();
+        let cpu_info = read_cpu_info(
+            self.physical_cores,
+            cores.len().max(1),
+            &self.cpu_caches,
+        );
+        let mem = read_memory();
         let (disks, disk_read_bps, disk_write_bps) = self.read_disks(have_delta, dt);
+        self.refresh_filesystems();
         let (nets, net_rx_bps, net_tx_bps) = self.read_nets(have_delta, dt);
         let ProcessScan {
             rows: processes,
@@ -208,6 +242,8 @@ impl Sampler {
         let connections = read_connections(&inodes, &names);
         self.refresh_services();
         self.refresh_startup();
+        self.refresh_logged_users();
+        let users = summarize_users(&processes, &self.logged_users);
 
         let load = fs::read_to_string("/proc/loadavg")
             .ok()
@@ -218,15 +254,16 @@ impl Sampler {
             .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
             .map(|secs| secs as u64)
             .unwrap_or(0);
-        let temps = read_temps();
+        let (temps, fans, voltages, powers) = read_hwmon();
         let gpus = read_gpus(dt, &gpu_delta, &gpu_resident);
+        let npus = self.read_npus(have_delta, dt);
         let battery = read_battery();
         let btime = read_btime();
         let processes = stamp_start(processes, btime, self.hz);
 
         if have_delta {
-            let mem_pct = pct(mem_used, mem_total);
-            let swap_pct = pct(swap_used, swap_total);
+            let mem_pct = pct(mem.used, mem.total);
+            let swap_pct = pct(mem.swap_used, mem.swap_total);
             let gpu = gpus.first().and_then(|gpu| gpu.busy).unwrap_or(-1.0);
             let bat = battery.as_ref().map(|bat| bat.percent).unwrap_or(-1.0);
             let top = top_processes(&processes);
@@ -250,30 +287,38 @@ impl Sampler {
             kernel: self.kernel.clone(),
             arch: std::env::consts::ARCH.to_string(),
             cpu_model: self.cpu_model.clone(),
+            cpu_info,
             logical_cpus: cores.len().max(1),
             uptime_secs,
             load,
             cpu_total,
             cores,
-            mem_total,
-            mem_used,
-            mem_available,
-            mem_cached,
-            swap_total,
-            swap_used,
+            mem_total: mem.total,
+            mem_used: mem.used,
+            mem_available: mem.available,
+            mem_cached: mem.cached,
+            swap_total: mem.swap_total,
+            swap_used: mem.swap_used,
+            mem,
             open_fds,
             psi_cpu: read_psi("/proc/pressure/cpu"),
             psi_mem: read_psi("/proc/pressure/memory"),
             psi_io: read_psi("/proc/pressure/io"),
             disks,
+            filesystems: self.filesystems.clone(),
             nets,
             disk_read_bps,
             disk_write_bps,
             net_rx_bps,
             net_tx_bps,
             temps,
+            fans,
+            voltages,
+            powers,
             gpus,
+            npus,
             battery,
+            users,
             processes,
             connections,
             services: self.services.clone(),
@@ -340,8 +385,13 @@ impl Sampler {
             write_sum += write_bps;
             rows.push(DiskSample {
                 name: name.to_string(),
+                model: read_disk_model(name),
+                capacity: read_disk_capacity(name),
+                rotational: read_disk_rotational(name),
                 read_bps,
                 write_bps,
+                read_total: sectors_r.saturating_mul(512),
+                write_total: sectors_w.saturating_mul(512),
             });
             next.insert(name.to_string(), (sectors_r, sectors_w));
         }
@@ -380,18 +430,42 @@ impl Sampler {
             if !iface_connected(name, &oper, carrier.as_deref()) {
                 continue;
             }
+            let (speed_mbps, mtu, driver) = read_iface_meta(name);
             rows.push(NetSample {
                 name: name.to_string(),
                 label: String::new(),
                 detail: String::new(),
                 rx_bps,
                 tx_bps,
+                rx_total: rx,
+                tx_total: tx,
+                speed_mbps,
+                mtu,
+                driver,
+                addrs: Vec::new(),
             });
         }
         self.nets = next;
+        let ips = self.cached_ips();
+        for row in &mut rows {
+            if let Some(addrs) = ips.get(&row.name) {
+                row.addrs = addrs.clone();
+            }
+        }
         label_links(&mut rows, &mut self.ssids);
         rows.sort_by(|a, b| a.label.cmp(&b.label).then(a.name.cmp(&b.name)));
         (rows, rx_sum, tx_sum)
+    }
+
+    fn cached_ips(&mut self) -> HashMap<String, Vec<String>> {
+        if let Some((at, map)) = &self.ip_cache {
+            if at.elapsed() < Duration::from_secs(8) {
+                return map.clone();
+            }
+        }
+        let map = read_ip_addrs();
+        self.ip_cache = Some((Instant::now(), map.clone()));
+        map
     }
 
     fn read_processes(&mut self, have_delta: bool, dt: f64) -> ProcessScan {
@@ -460,10 +534,12 @@ impl Sampler {
             };
             let mut gpu_engines = [0.0f32; GPU_ENGINES];
             let mut gpu_mem = 0u64;
+            let mut proc_fds = 0u32;
             let mut gpu_now: Vec<(String, [u64; GPU_ENGINES])> = Vec::new();
             if userspace {
                 let (seen, slots) = scan_task_fds(pid, &mut inodes);
                 open_fds = open_fds.saturating_add(seen);
+                proc_fds = seen.min(u32::MAX as u64) as u32;
                 for (pdev, ns, resident) in slots {
                     gpu_mem = gpu_mem.saturating_add(resident);
                     let resident_slot = gpu_resident.entry(pdev.clone()).or_insert(0);
@@ -499,7 +575,13 @@ impl Sampler {
                 },
             );
             let name = display_name(&raw.comm, &cmdline);
-            let app = userspace && is_session_app(pid);
+            let cgroup = read_cgroup(pid);
+            let app = userspace && is_session_app_text(&cgroup);
+            let pss = if self.use_pss && userspace {
+                read_pss_bytes(pid)
+            } else {
+                None
+            };
             names.insert(pid, name.clone());
             rows.push(ProcessRow {
                 pid,
@@ -514,7 +596,10 @@ impl Sampler {
                 threads: raw.threads.max(0),
                 cpu,
                 rss: raw.rss_pages.saturating_mul(self.page_size),
+                pss,
                 vsz: raw.vsize,
+                open_fds: proc_fds,
+                cgroup: shorten_cgroup(&cgroup),
                 read_bps,
                 write_bps,
                 net_bps,
@@ -559,6 +644,73 @@ impl Sampler {
         }
         self.startup = collect_startup();
         self.startup_ttl = 5;
+    }
+
+    fn refresh_filesystems(&mut self) {
+        if self.fs_ttl > 0 {
+            self.fs_ttl -= 1;
+            return;
+        }
+        self.filesystems = read_filesystems();
+        self.fs_ttl = 3;
+    }
+
+    fn refresh_logged_users(&mut self) {
+        if self.who_ttl > 0 {
+            self.who_ttl -= 1;
+            return;
+        }
+        self.logged_users = read_logged_users();
+        self.who_ttl = 5;
+    }
+
+    fn read_npus(&mut self, have_delta: bool, dt: f64) -> Vec<NpuSample> {
+        let mut npus = Vec::new();
+        let Ok(dir) = fs::read_dir("/sys/class/accel") else {
+            return npus;
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("accel") {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let uevent = fs::read_to_string(device.join("uevent")).unwrap_or_default();
+            let driver = uevent_value(&uevent, "DRIVER").unwrap_or("accel").to_string();
+            let pci_slot = uevent_value(&uevent, "PCI_SLOT_NAME").unwrap_or("").to_string();
+            let freq_mhz = read_u64(device.join("npu_current_frequency_mhz"))
+                .or_else(|| read_u64(device.join("freq_mhz")))
+                .map(|v| v as u32);
+            let max_freq_mhz = read_u64(device.join("npu_max_frequency_mhz"))
+                .or_else(|| read_u64(device.join("max_freq_mhz")))
+                .map(|v| v as u32);
+            let busy = read_u64(device.join("npu_busy_time_us")).and_then(|now_us| {
+                let prev = self.npu_busy_prev.insert(name.clone(), now_us);
+                if have_delta && dt > 0.0 {
+                    prev.map(|p| {
+                        let delta_us = now_us.saturating_sub(p) as f64;
+                        ((delta_us / (dt * 1_000_000.0)) * 100.0).clamp(0.0, 100.0) as f32
+                    })
+                } else {
+                    None
+                }
+            });
+            let display = match driver.as_str() {
+                "intel_vpu" => "Intel NPU".to_string(),
+                "amdxdna" => "AMD NPU".to_string(),
+                other => format!("NPU ({other})"),
+            };
+            npus.push(NpuSample {
+                name: display,
+                driver,
+                pci_slot,
+                busy,
+                freq_mhz,
+                max_freq_mhz,
+            });
+        }
+        npus.sort_by(|a, b| a.name.cmp(&b.name));
+        npus
     }
 }
 
@@ -640,25 +792,269 @@ fn read_btime() -> u64 {
     0
 }
 
-fn read_memory() -> (u64, u64, u64, u64, u64, u64) {
+fn read_memory() -> MemInfo {
     let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let total = parse_meminfo_kb(&text, "MemTotal") * 1024;
     let available = parse_meminfo_kb(&text, "MemAvailable") * 1024;
     let used = total.saturating_sub(available);
+    let buffers = parse_meminfo_kb(&text, "Buffers") * 1024;
     let cached = parse_meminfo_kb(&text, "Cached") * 1024;
+    let slab = parse_meminfo_kb(&text, "SReclaimable") * 1024;
+    let shmem = parse_meminfo_kb(&text, "Shmem") * 1024;
     let swap_total = parse_meminfo_kb(&text, "SwapTotal") * 1024;
     let swap_free = parse_meminfo_kb(&text, "SwapFree") * 1024;
-    (total, used, available, swap_total, swap_total.saturating_sub(swap_free), cached)
+    let swaps = fs::read_to_string("/proc/swaps")
+        .ok()
+        .map(|s| {
+            parse_swaps(&s)
+                .into_iter()
+                .map(|sw| SwapDevice {
+                    name: sw.name,
+                    total: sw.total_bytes,
+                    used: sw.used_bytes,
+                    is_zram: sw.is_zram,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    MemInfo {
+        total,
+        used,
+        available,
+        buffers,
+        cached,
+        slab,
+        shmem,
+        swap_total,
+        swap_used: swap_total.saturating_sub(swap_free),
+        swaps,
+    }
+}
+
+fn read_cgroup(pid: i32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default()
 }
 
 /// Session and app scopes are user applications.
 /// Services, system daemons, and kernel threads are background.
-fn is_session_app(pid: i32) -> bool {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+fn is_session_app_text(text: &str) -> bool {
     if text.contains("init.scope") || text.contains(".service") {
         return false;
     }
     text.contains("session-") || (text.contains(".scope") && text.contains("app-"))
+}
+
+fn read_pss_bytes(pid: i32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    parse_smaps_rollup_pss_kb(&text).map(|kb| kb.saturating_mul(1024))
+}
+
+fn read_physical_cores() -> usize {
+    let text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut pairs = HashSet::new();
+    let mut pkg = None::<String>;
+    let mut core = None::<String>;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if let (Some(p), Some(c)) = (pkg.take(), core.take()) {
+                pairs.insert((p, c));
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim() {
+                "physical id" => pkg = Some(v.trim().to_string()),
+                "core id" => core = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    if let (Some(p), Some(c)) = (pkg, core) {
+        pairs.insert((p, c));
+    }
+    pairs.len()
+}
+
+fn read_cpu_caches() -> Vec<(String, String)> {
+    let Ok(dir) = fs::read_dir("/sys/devices/system/cpu/cpu0/cache") else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("index") {
+            continue;
+        }
+        let path = entry.path();
+        let level = read_trim(&path.join("level").to_string_lossy());
+        let kind = read_trim(&path.join("type").to_string_lossy());
+        let size = read_trim(&path.join("size").to_string_lossy());
+        if !level.is_empty() && !size.is_empty() {
+            let short = match kind.as_str() {
+                "Data" => format!("L{level}d"),
+                "Instruction" => format!("L{level}i"),
+                _ => format!("L{level}"),
+            };
+            entries.push((short, size));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn read_cpu_info(
+    physical_cores: usize,
+    logical_cpus: usize,
+    caches: &[(String, String)],
+) -> CpuInfo {
+    let cur_mhz = cpu_mhz_avg();
+    let base_mhz = read_u64("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
+        .map(|khz| khz as f32 / 1000.0);
+    let max_mhz = read_u64("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+        .map(|khz| khz as f32 / 1000.0);
+    let governor = read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let driver = read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver");
+    CpuInfo {
+        physical_cores: if physical_cores == 0 { logical_cpus } else { physical_cores },
+        cur_mhz,
+        base_mhz,
+        max_mhz,
+        governor,
+        driver,
+        caches: caches.to_vec(),
+    }
+}
+
+fn cpu_mhz_avg() -> Option<f32> {
+    let text = fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut sum = 0.0_f32;
+    let mut n = 0.0_f32;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("cpu MHz") else { continue };
+        let Some((_, value)) = rest.split_once(':') else { continue };
+        if let Ok(mhz) = value.trim().parse::<f32>() {
+            sum += mhz;
+            n += 1.0;
+        }
+    }
+    (n > 0.0).then_some(sum / n)
+}
+
+fn read_disk_model(name: &str) -> String {
+    read_trim(&format!("/sys/block/{name}/device/model"))
+}
+
+fn read_disk_capacity(name: &str) -> u64 {
+    read_u64(format!("/sys/block/{name}/size"))
+        .map(|sectors| sectors.saturating_mul(512))
+        .unwrap_or(0)
+}
+
+fn read_disk_rotational(name: &str) -> Option<bool> {
+    match read_u64(format!("/sys/block/{name}/queue/rotational")) {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => None,
+    }
+}
+
+fn read_filesystems() -> Vec<FsSample> {
+    let Ok(text) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in parse_real_mounts(&text) {
+        let Ok(cpath) = CString::new(m.mount.as_str()) else {
+            continue;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+            continue;
+        }
+        let block = st.f_frsize as u64;
+        let total = (st.f_blocks as u64).saturating_mul(block);
+        let free = (st.f_bfree as u64).saturating_mul(block);
+        let available = (st.f_bavail as u64).saturating_mul(block);
+        if total == 0 {
+            continue;
+        }
+        out.push(FsSample {
+            mount: m.mount,
+            fstype: m.fstype,
+            total,
+            used: total.saturating_sub(free),
+            available,
+        });
+    }
+    out
+}
+
+fn read_iface_meta(name: &str) -> (Option<u32>, Option<u32>, String) {
+    if !safe_iface(name) {
+        return (None, None, String::new());
+    }
+    let speed = fs::read_to_string(format!("/sys/class/net/{name}/speed"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v as u32);
+    let mtu = read_u64(format!("/sys/class/net/{name}/mtu")).map(|v| v as u32);
+    let driver = fs::read_link(format!("/sys/class/net/{name}/device/driver"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    (speed, mtu, driver)
+}
+
+fn read_ip_addrs() -> HashMap<String, Vec<String>> {
+    let Ok(output) = Command::new("ip").args(["-o", "addr", "show"]).output() else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_ip_addrs(&text)
+}
+
+fn read_logged_users() -> HashSet<String> {
+    let Ok(output) = Command::new("who").output() else {
+        return HashSet::new();
+    };
+    if !output.status.success() {
+        return HashSet::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+        .collect()
+}
+
+fn summarize_users(processes: &[ProcessRow], logged: &HashSet<String>) -> Vec<UserSummary> {
+    let mut by_uid: HashMap<u32, UserSummary> = HashMap::new();
+    for row in processes {
+        if !row.userspace {
+            continue;
+        }
+        let entry = by_uid.entry(row.uid).or_insert_with(|| UserSummary {
+            user: row.user.clone(),
+            processes: 0,
+            cpu: 0.0,
+            rss: 0,
+            logged_in: logged.contains(&row.user),
+        });
+        entry.processes += 1;
+        entry.cpu += row.cpu;
+        entry.rss = entry.rss.saturating_add(row.pss.unwrap_or(row.rss));
+    }
+    let mut list: Vec<UserSummary> = by_uid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.logged_in
+            .cmp(&a.logged_in)
+            .then(b.rss.cmp(&a.rss))
+            .then(a.user.cmp(&b.user))
+    });
+    list
 }
 
 fn read_psi(path: &str) -> f32 {
@@ -897,10 +1293,13 @@ fn systemctl_stdout(user_unit: bool, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn read_temps() -> Vec<TempSample> {
+fn read_hwmon() -> (Vec<TempSample>, Vec<FanSample>, Vec<VoltageSample>, Vec<PowerSample>) {
     let mut temps = Vec::new();
+    let mut fans = Vec::new();
+    let mut voltages = Vec::new();
+    let mut powers = Vec::new();
     let Ok(dir) = fs::read_dir("/sys/class/hwmon") else {
-        return temps;
+        return (temps, fans, voltages, powers);
     };
     for hwmon in dir.flatten() {
         let path = hwmon.path();
@@ -913,49 +1312,85 @@ fn read_temps() -> Vec<TempSample> {
         };
         for entry in entries.flatten() {
             let file_name = entry.file_name().to_string_lossy().to_string();
-            if !(file_name.starts_with("temp") && file_name.ends_with("_input")) {
+            let Some(stem) = file_name.strip_suffix("_input") else {
                 continue;
-            }
+            };
             let Ok(raw) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let Ok(milli) = raw.trim().parse::<i32>() else {
-                continue;
-            };
-            if !(1_000..=150_000).contains(&milli) {
-                continue;
-            }
-            let label_path = path.join(file_name.replace("_input", "_label"));
-            let sensor = fs::read_to_string(label_path)
-                .ok()
-                .map(|text| text.trim().to_string())
-                .filter(|text| !text.is_empty());
-            let label = match (&chip, sensor) {
-                (chip, Some(sensor)) if !chip.is_empty() && sensor != *chip => {
-                    format!("{chip} {sensor}")
+            let label = sensor_label(&path, &chip, stem);
+            if stem.starts_with("temp") {
+                if let Ok(milli) = raw.trim().parse::<i32>() {
+                    if (1_000..=150_000).contains(&milli) {
+                        temps.push(TempSample {
+                            label,
+                            celsius: milli as f32 / 1000.0,
+                        });
+                    }
                 }
-                (_, Some(sensor)) => sensor,
-                (chip, None) if !chip.is_empty() => chip.clone(),
-                _ => file_name,
-            };
-            temps.push(TempSample {
-                label,
-                celsius: milli as f32 / 1000.0,
-            });
+            } else if stem.starts_with("fan") {
+                if let Ok(rpm) = raw.trim().parse::<u32>() {
+                    fans.push(FanSample { label, rpm });
+                }
+            } else if stem.starts_with("in") {
+                if let Ok(mv) = raw.trim().parse::<i64>() {
+                    if (0..=500_000).contains(&mv) {
+                        voltages.push(VoltageSample {
+                            label,
+                            volts: mv as f32 / 1000.0,
+                        });
+                    }
+                }
+            } else if stem.starts_with("power") {
+                if let Ok(uw) = raw.trim().parse::<u64>() {
+                    powers.push(PowerSample {
+                        label,
+                        watts: uw as f32 / 1_000_000.0,
+                    });
+                }
+            }
         }
     }
     temps.sort_by(|a, b| a.label.cmp(&b.label));
     temps.dedup_by(|a, b| a.label == b.label);
-    if temps.len() > 12 {
+    if temps.len() > 24 {
         temps.retain(|temp| {
             let label = temp.label.to_lowercase();
-            ["package", "core", "cpu", "tctl", "composite", "gpu", "edge", "nvme", "junction", "pch"]
+            ["package", "core", "cpu", "tctl", "composite", "gpu", "edge", "nvme", "junction", "pch", "wifi", "spd"]
                 .iter()
                 .any(|needle| label.contains(needle))
         });
     }
-    temps.truncate(12);
-    temps
+    temps.truncate(24);
+    fans.sort_by(|a, b| a.label.cmp(&b.label));
+    voltages.sort_by(|a, b| a.label.cmp(&b.label));
+    powers.sort_by(|a, b| a.label.cmp(&b.label));
+    (temps, fans, voltages, powers)
+}
+
+fn sensor_label(path: &Path, chip: &str, stem: &str) -> String {
+    let label_path = path.join(format!("{stem}_label"));
+    let sensor = fs::read_to_string(label_path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    match (chip, sensor) {
+        (chip, Some(sensor)) if !chip.is_empty() && sensor != chip => format!("{chip} {sensor}"),
+        (_, Some(sensor)) => sensor,
+        (chip, None) if !chip.is_empty() => format!("{chip} {stem}"),
+        _ => stem.to_string(),
+    }
+}
+
+fn read_device_power_watts(device: &Path) -> Option<f32> {
+    let dir = fs::read_dir(device.join("hwmon")).ok()?;
+    for entry in dir.flatten() {
+        let p = entry.path();
+        if let Some(uw) = read_u64(p.join("power1_average")).or_else(|| read_u64(p.join("power1_input"))) {
+            return Some(uw as f32 / 1_000_000.0);
+        }
+    }
+    None
 }
 
 fn read_gpus(
@@ -981,14 +1416,26 @@ fn read_gpus(
         // amdgpu publishes a hardware busy counter. Everywhere else, including
         // Intel i915, the device percent is the busiest engine across clients.
         let sysfs_busy = read_f32(device.join("gpu_busy_percent"));
-        let fd_busy = delta_ns.get(&slot).map(|ns| busiest_engine(&engine_percents(ns, dt)));
+        let fd_percents = delta_ns.get(&slot).map(|ns| engine_percents(ns, dt));
+        let fd_busy = fd_percents.map(|p| busiest_engine(&p));
         let busy = sysfs_busy.or(fd_busy).or(Some(0.0));
+        let engines: Vec<(&'static str, f32)> = fd_percents
+            .map(|p| {
+                ENGINE_NAMES
+                    .iter()
+                    .copied()
+                    .zip(p.iter().copied())
+                    .filter(|(_, val)| *val > 0.0)
+                    .collect()
+            })
+            .unwrap_or_default();
         let sysfs_used = read_u64(device.join("mem_info_vram_used"));
         let vram_total = read_u64(device.join("mem_info_vram_total"));
         let vram_used = sysfs_used.or_else(|| resident.get(&slot).copied()).or(Some(0));
         let clock_mhz = read_u64(path.join("gt/gt0/rps_act_freq_mhz"))
             .or_else(|| read_u64(path.join("gt_act_freq_mhz")))
             .map(|mhz| mhz as u32);
+        let power_watts = read_device_power_watts(&device);
         let name = vendor_gpu_name(&pci).unwrap_or_else(|| {
             if pci.is_empty() {
                 format!("{card} ({driver})")
@@ -1000,10 +1447,14 @@ fn read_gpus(
             card,
             GpuSample {
                 name,
+                driver,
+                pci_slot: slot,
                 busy,
                 vram_used,
                 vram_total,
                 clock_mhz,
+                power_watts,
+                engines,
             },
         ));
     }
@@ -1137,15 +1588,66 @@ fn read_battery() -> Option<BatterySample> {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let model = read_trim(&path.join("model_name").to_string_lossy());
         let watts = read_watts(&path);
+        let voltage_v = read_u64(path.join("voltage_now")).map(|uv| uv as f32 / 1_000_000.0);
+        let cycles = read_u64(path.join("cycle_count")).map(|v| v as u32);
+        let (energy_now_wh, energy_full_wh, energy_design_wh) = read_battery_energy(&path);
+        let health_pct = energy_full_wh
+            .zip(energy_design_wh)
+            .filter(|(_, design)| *design > 0.0)
+            .map(|(full, design)| (full / design * 100.0).clamp(0.0, 100.0));
+        let eta_secs = match (status.as_str(), energy_now_wh, energy_full_wh, watts) {
+            ("Discharging", Some(now), _, Some(w)) if w > 0.1 => Some((now / w * 3600.0) as u64),
+            ("Charging", Some(now), Some(full), Some(w)) if w > 0.1 && full > now => {
+                Some(((full - now) / w * 3600.0) as u64)
+            }
+            _ => None,
+        };
         return Some(BatterySample {
             name: entry.file_name().to_string_lossy().to_string(),
+            model,
             percent,
             status,
             watts,
+            voltage_v,
+            health_pct,
+            cycles,
+            energy_now_wh,
+            energy_full_wh,
+            energy_design_wh,
+            eta_secs,
         });
     }
     None
+}
+
+fn read_battery_energy(path: &Path) -> (Option<f32>, Option<f32>, Option<f32>) {
+    if let (Some(now), Some(full), Some(design)) = (
+        read_u64(path.join("energy_now")),
+        read_u64(path.join("energy_full")),
+        read_u64(path.join("energy_full_design")),
+    ) {
+        return (
+            Some(now as f32 / 1_000_000.0),
+            Some(full as f32 / 1_000_000.0),
+            Some(design as f32 / 1_000_000.0),
+        );
+    }
+    if let (Some(v), Some(now), Some(full), Some(design)) = (
+        read_u64(path.join("voltage_now")),
+        read_u64(path.join("charge_now")),
+        read_u64(path.join("charge_full")),
+        read_u64(path.join("charge_full_design")),
+    ) {
+        let vf = v as f64 / 1_000_000.0;
+        return (
+            Some((now as f64 / 1_000_000.0 * vf) as f32),
+            Some((full as f64 / 1_000_000.0 * vf) as f32),
+            Some((design as f64 / 1_000_000.0 * vf) as f32),
+        );
+    }
+    (None, None, None)
 }
 
 fn read_watts(path: &Path) -> Option<f32> {
@@ -1209,18 +1711,32 @@ impl Slot {
 pub struct Control {
     stop: AtomicBool,
     refresh_aux: AtomicBool,
+    use_pss: AtomicBool,
+    interval_ms: AtomicU64,
     wake: Condvar,
     lock: Mutex<()>,
 }
 
 impl Control {
-    pub fn new() -> Arc<Self> {
+    pub fn new(interval_ms: u64, use_pss: bool) -> Arc<Self> {
         Arc::new(Self {
             stop: AtomicBool::new(false),
             refresh_aux: AtomicBool::new(false),
+            use_pss: AtomicBool::new(use_pss),
+            interval_ms: AtomicU64::new(interval_ms.clamp(250, 10_000)),
             wake: Condvar::new(),
             lock: Mutex::new(()),
         })
+    }
+
+    pub fn set_interval_ms(&self, ms: u64) {
+        self.interval_ms.store(ms.clamp(250, 10_000), Ordering::SeqCst);
+        self.poke();
+    }
+
+    pub fn set_use_pss(&self, use_pss: bool) {
+        self.use_pss.store(use_pss, Ordering::SeqCst);
+        self.poke();
     }
 
     pub fn poke(&self) {
@@ -1252,13 +1768,15 @@ pub fn spawn(slot: Arc<Slot>, control: Arc<Control>) -> thread::JoinHandle<()> {
                 if control.stop.load(Ordering::SeqCst) {
                     break;
                 }
+                sampler.set_use_pss(control.use_pss.load(Ordering::SeqCst));
                 if control.refresh_requested() {
                     sampler.refresh_aux();
                 }
                 let started = Instant::now();
                 let (snap, hist) = sampler.sample();
                 slot.store(Arc::new(snap), Arc::new(hist));
-                let rest = Duration::from_millis(1000).saturating_sub(started.elapsed());
+                let target = Duration::from_millis(control.interval_ms.load(Ordering::SeqCst));
+                let rest = target.saturating_sub(started.elapsed());
                 let guard = control.lock.lock().expect("sampler wait");
                 if control.stop.load(Ordering::SeqCst) {
                     break;
@@ -1310,6 +1828,14 @@ pub fn dump_stdout() {
     if let Some(bat) = &snap.battery {
         println!("battery {:.0}% {}", bat.percent, bat.status);
     }
+    for npu in &snap.npus {
+        println!(
+            "npu {}  {}  freq {}",
+            npu.name,
+            npu.busy.map(|b| format!("{b:.1}%")).unwrap_or_else(|| "n/a".into()),
+            npu.freq_mhz.map(|m| format!("{m} MHz")).unwrap_or_else(|| "n/a".into())
+        );
+    }
     for row in ranked.into_iter().filter(|row| row.userspace).take(8) {
         println!(
             "  {:>7}  {:>6.1}%  {:>10}  net {:>10}  gpu {:>5.1}%  {}",
@@ -1321,6 +1847,39 @@ pub fn dump_stdout() {
             row.name
         );
     }
+}
+
+pub fn dump_json() {
+    let mut sampler = Sampler::new();
+    let _ = sampler.sample();
+    thread::sleep(Duration::from_millis(350));
+    let (snap, _) = sampler.sample();
+    let mut out = String::from("{");
+    out.push_str(&format!(
+        "\"hostname\":\"{}\",\"kernel\":\"{}\",\"cpu_model\":\"{}\",\"logical_cpus\":{},\"uptime_secs\":{},\"cpu_percent\":{:.2},\"mem_used\":{},\"mem_total\":{},\"swap_used\":{},\"swap_total\":{},\"disk_read_bps\":{:.1},\"disk_write_bps\":{:.1},\"net_rx_bps\":{:.1},\"net_tx_bps\":{:.1},\"processes\":{},\"connections\":{},\"services\":{},\"fans\":{},\"npus\":{},\"sample_ms\":{}",
+        json_escape(&snap.hostname),
+        json_escape(&snap.kernel),
+        json_escape(&snap.cpu_model),
+        snap.logical_cpus,
+        snap.uptime_secs,
+        snap.cpu_total,
+        snap.mem_used,
+        snap.mem_total,
+        snap.swap_used,
+        snap.swap_total,
+        snap.disk_read_bps,
+        snap.disk_write_bps,
+        snap.net_rx_bps,
+        snap.net_tx_bps,
+        snap.processes.len(),
+        snap.connections.len(),
+        snap.services.len(),
+        snap.fans.len(),
+        snap.npus.len(),
+        snap.sample_ms,
+    ));
+    out.push('}');
+    println!("{out}");
 }
 
 #[cfg(test)]

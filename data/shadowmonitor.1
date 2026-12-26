@@ -1,9 +1,9 @@
-.TH SHADOWMONITOR 1 "December 2026" "ShadowMonitor 1.0.0" "User commands"
+.TH SHADOWMONITOR 1 "December 2026" "ShadowMonitor 1.1.0" "User commands"
 .SH NAME
 shadowmonitor \- system monitor for Arch Linux
 .SH SYNOPSIS
 .B shadowmonitor
-[\fB\-\-dump\fR]
+[\fB\-\-dump\fR [\fB\-\-json\fR]]
 [\fB\-\-version\fR]
 [\fB\-\-help\fR]
 .SH DESCRIPTION
@@ -20,6 +20,9 @@ Stopping a few session-critical system units is refused.
 .TP
 .B \-\-dump
 Sample twice and print a short summary. Does not open a window.
+.TP
+.B \-\-dump \-\-json
+Sample twice and print a JSON summary. Does not open a window.
 .TP
 .B \-\-version
 Print the version and exit.

@@ -1,4 +1,5 @@
 mod actions;
+mod config;
 mod format;
 mod model;
 mod parse;
@@ -12,8 +13,9 @@ const HELP: &str = "\
 ShadowMonitor — a system monitor for Arch Linux
 
 Usage:
-  shadowmonitor           Open the window
-  shadowmonitor --dump    Print one sample and exit
+  shadowmonitor               Open the window
+  shadowmonitor --dump        Print one sample and exit
+  shadowmonitor --dump --json Print one sample as JSON and exit
   shadowmonitor --version
   shadowmonitor --help
 ";
@@ -29,10 +31,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "--dump") {
-        sample::dump_stdout();
+        if args.iter().any(|arg| arg == "--json") {
+            sample::dump_json();
+        } else {
+            sample::dump_stdout();
+        }
         return ExitCode::SUCCESS;
     }
-    if let Some(unknown) = args.first() {
+    if let Some(unknown) = args.iter().find(|arg| *arg != "--json") {
         eprintln!("Unknown argument: {unknown}\n{HELP}");
         return ExitCode::FAILURE;
     }

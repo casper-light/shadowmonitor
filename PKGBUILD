@@ -1,6 +1,6 @@
 # Maintainer: Casper Light <casper-light@users.noreply.github.com>
 pkgname=shadowmonitor
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='System monitor for Arch Linux: processes, performance, connections, services, and history'
 arch=('x86_64' 'aarch64')

@@ -43,6 +43,8 @@ enum SortKey {
     Mem,
     Read,
     Write,
+    Net,
+    Gpu,
 }
 
 struct Line {
@@ -61,6 +63,7 @@ struct Line {
 
 type ActivateCallback = Box<dyn Fn(u32)>;
 type ModeCallback = Box<dyn Fn(u8)>;
+type KernelCallback = Box<dyn Fn(bool)>;
 
 struct Inner {
     list: gtk4::ListBox,
@@ -75,10 +78,14 @@ struct Inner {
     sort: Cell<SortKey>,
     descending: Cell<bool>,
     kernel: Cell<bool>,
+    use_pss: Cell<bool>,
+    privacy: Cell<bool>,
+    dark: Rc<Cell<bool>>,
     groups_open: RefCell<HashSet<String>>,
     apps_open: RefCell<HashSet<i32>>,
     on_activate: RefCell<Option<ActivateCallback>>,
     on_mode: RefCell<Option<ModeCallback>>,
+    on_kernel: RefCell<Option<KernelCallback>>,
     cpu_value: gtk4::Label,
     cpu_sub: gtk4::Label,
     mem_value: gtk4::Label,
@@ -135,16 +142,17 @@ impl ProcessPage {
         let net_series = Rc::new(RefCell::new(Vec::new()));
         let gpu_series = Rc::new(RefCell::new(Vec::new()));
 
+        let dark = Rc::new(Cell::new(true));
         let (cpu_card, cpu_value, cpu_sub, _, cpu_draw) = vital("CPU", "cpu", "100%");
         let (mem_card, mem_value, mem_sub, _, mem_draw) = vital("Memory", "mem", "");
         let (disk_card, disk_value, disk_sub, disk_scale, disk_draw) = vital("Disk", "disk", "");
         let (net_card, net_value, net_sub, net_scale, net_draw) = vital("Network", "net", "");
         let (gpu_card, gpu_value, gpu_sub, _, gpu_draw) = vital("GPU", "gpu", "100%");
-        wire_spark(&cpu_draw, Rc::clone(&cpu_series), CPU, Some(100.0));
-        wire_spark(&mem_draw, Rc::clone(&mem_series), MEM, Some(100.0));
-        wire_spark(&disk_draw, Rc::clone(&disk_series), DISK, None);
-        wire_spark(&net_draw, Rc::clone(&net_series), NET, None);
-        wire_spark(&gpu_draw, Rc::clone(&gpu_series), GPU, Some(100.0));
+        wire_spark(&cpu_draw, Rc::clone(&cpu_series), CPU, Some(100.0), Rc::clone(&dark));
+        wire_spark(&mem_draw, Rc::clone(&mem_series), MEM, Some(100.0), Rc::clone(&dark));
+        wire_spark(&disk_draw, Rc::clone(&disk_series), DISK, None, Rc::clone(&dark));
+        wire_spark(&net_draw, Rc::clone(&net_series), NET, None, Rc::clone(&dark));
+        wire_spark(&gpu_draw, Rc::clone(&gpu_series), GPU, Some(100.0), Rc::clone(&dark));
 
         let vitals = gtk4::Box::new(Orientation::Horizontal, 0);
         vitals.set_homogeneous(true);
@@ -243,10 +251,14 @@ impl ProcessPage {
             sort: Cell::new(SortKey::Name),
             descending: Cell::new(false),
             kernel: Cell::new(false),
+            use_pss: Cell::new(false),
+            privacy: Cell::new(false),
+            dark,
             groups_open: RefCell::new(groups_open),
             apps_open: RefCell::new(HashSet::new()),
             on_activate: RefCell::new(None),
             on_mode: RefCell::new(None),
+            on_kernel: RefCell::new(None),
             cpu_value,
             cpu_sub,
             mem_value,
@@ -353,6 +365,28 @@ impl ProcessPage {
         redraw(&self.inner);
     }
 
+    pub fn on_kernel_changed(&self, handler: impl Fn(bool) + 'static) {
+        *self.inner.on_kernel.borrow_mut() = Some(Box::new(handler));
+    }
+
+    pub fn set_dark(&self, dark: bool) {
+        self.inner.dark.set(dark);
+        for plot in &self.inner.plots {
+            plot.queue_draw();
+        }
+    }
+
+    pub fn set_privacy(&self, privacy: bool) {
+        self.inner.privacy.set(privacy);
+        self.inner.details_id.borrow_mut().clear();
+        refresh_details(&self.inner);
+    }
+
+    pub fn set_use_pss(&self, use_pss: bool) {
+        self.inner.use_pss.set(use_pss);
+        redraw(&self.inner);
+    }
+
     pub fn set_details_visible(&self, visible: bool) {
         self.inner.details_on.set(visible);
         self.inner.last_width.set(0);
@@ -406,7 +440,7 @@ fn place_details(inner: &Inner) {
 
 fn paint_vitals(inner: &Inner, snap: &Snapshot, hist: &HistSnapshot) {
     inner.cpu_value.set_label(&format!("{:.0} %", snap.cpu_total));
-    let mhz = cpu_mhz();
+    let mhz = snap.cpu_info.cur_mhz;
     let temp = snap.temps.first().map(|temp| format!("{:.0} °C", temp.celsius));
     let mut sub = Vec::new();
     if let Some(mhz) = mhz {
@@ -489,10 +523,11 @@ fn redraw(inner: &Rc<Inner>) {
         lines.len() == keys.len() && lines.iter().zip(keys.iter()).all(|(line, key)| line.key == *key)
     };
     if same {
+        let use_pss = inner.use_pss.get();
         {
             let mut lines = inner.lines.borrow_mut();
             for (line, item) in lines.iter_mut().zip(items.iter()) {
-                apply_line(line, item);
+                apply_line(line, item, use_pss);
             }
         }
         refresh_details(inner);
@@ -554,7 +589,7 @@ enum Item {
         net: f64,
         gpu: f32,
     },
-    Proc { row: ProcessRow, depth: i32, children: usize },
+    Proc { row: Box<ProcessRow>, depth: i32, children: usize },
 }
 
 fn layout_items(rows: &[ProcessRow], mode: Mode, inner: &Rc<Inner>) -> Vec<Item> {
@@ -563,7 +598,7 @@ fn layout_items(rows: &[ProcessRow], mode: Mode, inner: &Rc<Inner>) -> Vec<Item>
         Mode::List => {
             let mut rows = rows.to_vec();
             sort_rows(&mut rows, inner.sort.get(), inner.descending.get());
-            items.extend(rows.into_iter().map(|row| Item::Proc { row, depth: 0, children: 0 }));
+            items.extend(rows.into_iter().map(|row| Item::Proc { row: Box::new(row), depth: 0, children: 0 }));
         }
         Mode::Tree => {
             items.extend(tree_items(rows, inner));
@@ -579,8 +614,12 @@ fn layout_items(rows: &[ProcessRow], mode: Mode, inner: &Rc<Inner>) -> Vec<Item>
 }
 
 fn push_group(inner: &Rc<Inner>, items: &mut Vec<Item>, key: &str, title: &str, back: bool, rows: &[&ProcessRow]) {
+    let use_pss = inner.use_pss.get();
     let cpu: f32 = rows.iter().map(|row| row.cpu).sum();
-    let rss: u64 = rows.iter().map(|row| row.rss).sum();
+    let rss: u64 = rows
+        .iter()
+        .map(|row| if use_pss { row.pss.unwrap_or(row.rss) } else { row.rss })
+        .sum();
     let read: f64 = rows.iter().map(|row| row.read_bps).sum();
     let write: f64 = rows.iter().map(|row| row.write_bps).sum();
     let net: f64 = rows.iter().map(|row| row.net_bps).sum();
@@ -613,7 +652,7 @@ fn push_group(inner: &Rc<Inner>, items: &mut Vec<Item>, key: &str, title: &str, 
     } else {
         let mut owned: Vec<ProcessRow> = rows.iter().map(|row| (*row).clone()).collect();
         sort_rows(&mut owned, inner.sort.get(), inner.descending.get());
-        items.extend(owned.into_iter().map(|row| Item::Proc { row, depth: 1, children: 0 }));
+        items.extend(owned.into_iter().map(|row| Item::Proc { row: Box::new(row), depth: 1, children: 0 }));
     }
 }
 
@@ -634,11 +673,11 @@ fn forest(rows: &[&ProcessRow], inner: &Rc<Inner>) -> Vec<Item> {
         let kids = by_parent.remove(&root.pid).unwrap_or_default();
         let count = kids.len();
         let pid = root.pid;
-        items.push(Item::Proc { row: root, depth: 1, children: count });
+        items.push(Item::Proc { row: Box::new(root), depth: 1, children: count });
         if count > 0 && inner.apps_open.borrow().contains(&pid) {
             let mut kids = kids;
             sort_rows(&mut kids, inner.sort.get(), inner.descending.get());
-            items.extend(kids.into_iter().map(|row| Item::Proc { row, depth: 2, children: 0 }));
+            items.extend(kids.into_iter().map(|row| Item::Proc { row: Box::new(row), depth: 2, children: 0 }));
         }
     }
     items
@@ -662,7 +701,7 @@ fn tree_items(rows: &[ProcessRow], inner: &Rc<Inner>) -> Vec<Item> {
         for node in nodes.drain(..) {
             let mut kids = by_parent.remove(&node.pid).unwrap_or_default();
             let count = kids.len();
-            items.push(Item::Proc { row: node, depth, children: count });
+            items.push(Item::Proc { row: Box::new(node), depth, children: count });
             if count > 0 && depth < 6 {
                 walk(items, &mut kids, by_parent, inner, depth + 1);
             }
@@ -678,9 +717,11 @@ fn sort_rows(rows: &mut [ProcessRow], key: SortKey, descending: bool) {
             SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             SortKey::Pid => a.pid.cmp(&b.pid),
             SortKey::Cpu => a.cpu.total_cmp(&b.cpu),
-            SortKey::Mem => a.rss.cmp(&b.rss),
+            SortKey::Mem => a.pss.unwrap_or(a.rss).cmp(&b.pss.unwrap_or(b.rss)),
             SortKey::Read => a.read_bps.total_cmp(&b.read_bps),
             SortKey::Write => a.write_bps.total_cmp(&b.write_bps),
+            SortKey::Net => a.net_bps.total_cmp(&b.net_bps),
+            SortKey::Gpu => a.gpu.total_cmp(&b.gpu),
         };
         if descending { order.reverse() } else { order }
     });
@@ -702,7 +743,7 @@ fn item_key(item: &Item) -> String {
     }
 }
 
-fn apply_line(line: &mut Line, item: &Item) {
+fn apply_line(line: &mut Line, item: &Item, use_pss: bool) {
     match item {
         Item::Group { count, cpu, rss, read, write, net, gpu, .. } => {
             if let Some(badge) = &line.badge {
@@ -721,7 +762,8 @@ fn apply_line(line: &mut Line, item: &Item) {
                     badge.set_label(&text);
                 }
             }
-            paint_metrics(line, row.cpu, row.rss, row.read_bps, row.write_bps, row.net_bps, row.gpu);
+            let mem = if use_pss { row.pss.unwrap_or(row.rss) } else { row.rss };
+            paint_metrics(line, row.cpu, mem, row.read_bps, row.write_bps, row.net_bps, row.gpu);
             line.target = Some(target_of(row));
         }
     }
@@ -844,7 +886,8 @@ fn build_line(inner: &Rc<Inner>, item: Item) -> Line {
             }
             row_box.append(&name_box);
             row_box.append(&num(&proc.pid.to_string(), W_PID));
-            let metrics = append_metrics(&row_box, proc.cpu, proc.rss, proc.read_bps, proc.write_bps, proc.net_bps, proc.gpu);
+            let mem = if inner.use_pss.get() { proc.pss.unwrap_or(proc.rss) } else { proc.rss };
+            let metrics = append_metrics(&row_box, proc.cpu, mem, proc.read_bps, proc.write_bps, proc.net_bps, proc.gpu);
             let row = gtk4::ListBoxRow::new();
             row.set_child(Some(&row_box));
             if children > 0 {
@@ -920,6 +963,7 @@ fn refresh_details(inner: &Inner) {
             inner.lines.borrow().get(index as usize).and_then(|line| line.target.clone())
         }
     });
+    let hide = inner.privacy.get();
     if let Some(target) = selected {
         let row = snap.processes.iter().find(|row| row.pid == target.pid && row.start_ticks == target.start_ticks).cloned();
         inner.details_icon.set_icon_name(Some("application-x-executable-symbolic"));
@@ -942,12 +986,12 @@ fn refresh_details(inner: &Inner) {
     inner.details_icon.set_icon_name(Some("computer-symbolic"));
     inner.details_title.set_label("This computer");
     let id = pc_structure_id(&snap);
-    let readings = pc_readings(&snap);
+    let readings = pc_readings(&snap, hide);
     if inner.details_id.borrow().as_str() == id && apply_readings(&inner.details_host, &readings) {
         return;
     }
     clear_box(&inner.details_host);
-    fill_pc(&inner.details_host, &snap);
+    fill_pc(&inner.details_host, &snap, hide);
     *inner.details_id.borrow_mut() = id;
 }
 
@@ -1001,11 +1045,11 @@ fn pc_structure_id(snap: &Snapshot) -> String {
     )
 }
 
-fn pc_readings(snap: &Snapshot) -> Vec<String> {
-    pc_cards(snap).into_iter().map(|card| card.body).collect()
+fn pc_readings(snap: &Snapshot, hide_private: bool) -> Vec<String> {
+    pc_cards(snap, hide_private).into_iter().map(|card| card.body).collect()
 }
 
-fn pc_cards(snap: &Snapshot) -> Vec<DetailCard> {
+fn pc_cards(snap: &Snapshot, hide_private: bool) -> Vec<DetailCard> {
     let mut cards = Vec::new();
     cards.push(DetailCard {
         icon: "dialog-information-symbolic",
@@ -1042,7 +1086,11 @@ fn pc_cards(snap: &Snapshot) -> Vec<DetailCard> {
     }
     for net in snap.nets.iter().take(4) {
         let wireless = net.label.starts_with("Wi-Fi");
-        let shown = if net.detail.is_empty() { net.name.as_str() } else { net.detail.as_str() };
+        let shown = if hide_private || net.detail.is_empty() {
+            net.name.as_str()
+        } else {
+            net.detail.as_str()
+        };
         cards.push(DetailCard {
             icon: if wireless { "network-wireless-symbolic" } else { "network-wired-symbolic" },
             title: if net.label.is_empty() { "Network".into() } else { net.label.clone() },
@@ -1079,8 +1127,8 @@ fn pc_cards(snap: &Snapshot) -> Vec<DetailCard> {
     cards
 }
 
-fn fill_pc(host: &gtk4::Box, snap: &Snapshot) {
-    for card in pc_cards(snap) {
+fn fill_pc(host: &gtk4::Box, snap: &Snapshot, hide_private: bool) {
+    for card in pc_cards(snap, hide_private) {
         host.append(&detail_card(card.icon, &card.title, &card.body));
     }
 }
@@ -1088,9 +1136,10 @@ fn fill_pc(host: &gtk4::Box, snap: &Snapshot) {
 fn proc_structure_id(row: &ProcessRow) -> String {
     let cmd = if row.cmdline.is_empty() { row.exe.as_str() } else { row.cmdline.as_str() };
     format!(
-        "proc:{}:{}:{}:{}",
+        "proc:{}:{}:{}:{}:{}",
         row.pid,
         row.start_ticks,
+        usize::from(row.pss.is_some()),
         usize::from(!exe_base(&row.exe).is_empty()),
         usize::from(!cmd.is_empty())
     )
@@ -1099,14 +1148,16 @@ fn proc_structure_id(row: &ProcessRow) -> String {
 fn proc_readings(row: &ProcessRow) -> Vec<String> {
     let mut out = vec![
         cpu_text(row.cpu),
-        bytes(row.rss),
+        bytes(row.pss.unwrap_or(row.rss)),
         row.name.clone(),
         row.pid.to_string(),
         row.ppid.to_string(),
         row.user.clone(),
         row.state_label.clone(),
         row.threads.to_string(),
+        row.open_fds.to_string(),
         row.nice.to_string(),
+        row.cgroup.clone(),
         format::format_unix(row.started_unix),
         zero_rate(row.read_bps),
         zero_rate(row.write_bps),
@@ -1114,6 +1165,9 @@ fn proc_readings(row: &ProcessRow) -> Vec<String> {
         cpu_text(row.gpu),
         bytes(row.gpu_mem),
     ];
+    if row.pss.is_some() {
+        out.push(bytes(row.rss));
+    }
     let cmd = if row.cmdline.is_empty() { row.exe.clone() } else { row.cmdline.clone() };
     if !cmd.is_empty() {
         out.push(cmd);
@@ -1132,7 +1186,8 @@ fn fill_process(host: &gtk4::Box, row: &ProcessRow) {
     }
     let metrics = gtk4::Box::new(Orientation::Horizontal, 8);
     metrics.append(&mini_metric("CPU", &cpu_text(row.cpu)));
-    metrics.append(&mini_metric("Memory", &bytes(row.rss)));
+    let mem_label = if row.pss.is_some() { "Memory (PSS)" } else { "Memory" };
+    metrics.append(&mini_metric(mem_label, &bytes(row.pss.unwrap_or(row.rss))));
     host.append(&metrics);
     host.append(&kv("Process", &row.name));
     host.append(&kv("PID", &row.pid.to_string()));
@@ -1140,13 +1195,18 @@ fn fill_process(host: &gtk4::Box, row: &ProcessRow) {
     host.append(&kv("User name", &row.user));
     host.append(&kv("State", &row.state_label));
     host.append(&kv("Threads", &row.threads.to_string()));
+    host.append(&kv("Open FDs", &row.open_fds.to_string()));
     host.append(&kv("Nice", &row.nice.to_string()));
+    host.append(&kv("Group", &row.cgroup));
     host.append(&kv("Started", &format::format_unix(row.started_unix)));
     host.append(&kv("Disk read", &zero_rate(row.read_bps)));
     host.append(&kv("Disk write", &zero_rate(row.write_bps)));
     host.append(&kv("Network", &zero_rate(row.net_bps)));
     host.append(&kv("GPU", &cpu_text(row.gpu)));
     host.append(&kv("GPU memory", &bytes(row.gpu_mem)));
+    if row.pss.is_some() {
+        host.append(&kv("RSS", &bytes(row.rss)));
+    }
     let cmd = if row.cmdline.is_empty() { row.exe.clone() } else { row.cmdline.clone() };
     if !cmd.is_empty() {
         host.append(&detail_card("text-x-generic-symbolic", "Command", &cmd));
@@ -1306,9 +1366,15 @@ fn vital(title: &str, dot: &str, scale: &str) -> (gtk4::Box, gtk4::Label, gtk4::
     (card, value, sub, scale_label, plot)
 }
 
-fn wire_spark(plot: &gtk4::DrawingArea, series: Rc<RefCell<Vec<f32>>>, rgb: (f64, f64, f64), forced: Option<f32>) {
+fn wire_spark(
+    plot: &gtk4::DrawingArea,
+    series: Rc<RefCell<Vec<f32>>>,
+    rgb: (f64, f64, f64),
+    forced: Option<f32>,
+    dark: Rc<Cell<bool>>,
+) {
     plot.set_draw_func(move |_, cr, width, height| {
-        spark::plot(cr, width, height, &series.borrow(), forced, rgb, true);
+        spark::plot(cr, width, height, &series.borrow(), forced, rgb, dark.get());
     });
 }
 
@@ -1330,6 +1396,8 @@ fn header_buttons(inner: &Rc<Inner>) -> gtk4::Box {
         ("Memory", SortKey::Mem, false, W_MEM),
         ("Disk read", SortKey::Read, false, W_READ),
         ("Disk write", SortKey::Write, false, W_WRITE),
+        ("Network", SortKey::Net, false, W_NET),
+        ("GPU", SortKey::Gpu, false, W_GPU),
     ];
     let mut buttons = Vec::new();
     for (title, key, expand, width) in specs {
@@ -1354,8 +1422,6 @@ fn header_buttons(inner: &Rc<Inner>) -> gtk4::Box {
             redraw(&inner);
         });
     }
-    row.append(&head_fixed("Network", W_NET));
-    row.append(&head_fixed("GPU", W_GPU));
     row
 }
 
@@ -1422,31 +1488,14 @@ fn fill_process_toolbar(
     }
     let kernel_inner = Rc::clone(inner);
     kernel.connect_toggled(move |button| {
-        kernel_inner.kernel.set(button.is_active());
+        let active = button.is_active();
+        kernel_inner.kernel.set(active);
+        if let Some(handler) = kernel_inner.on_kernel.borrow().as_ref() {
+            handler(active);
+        }
         redraw(&kernel_inner);
     });
     (vec![(apps, Mode::Apps), (list, Mode::List), (tree, Mode::Tree)], kernel)
-}
-
-fn head(text: &str, expand: bool) -> gtk4::Label {
-    let label = gtk4::Label::new(Some(text));
-    label.set_xalign(0.0);
-    if expand {
-        label.set_hexpand(true);
-        label.set_size_request(72, -1);
-    }
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    label
-}
-
-fn head_fixed(text: &str, width: i32) -> gtk4::Label {
-    let label = head(text, false);
-    label.set_size_request(width, -1);
-    label.set_hexpand(false);
-    label.set_max_width_chars(1);
-    label.set_width_chars(1);
-    label.set_xalign(1.0);
-    label
 }
 
 fn row_box() -> gtk4::Box {
@@ -1542,7 +1591,11 @@ fn row_menu(inner: &Rc<Inner>, row: &gtk4::ListBoxRow) -> gtk4::Popover {
         &[
             ("End", "win.end"),
             ("Kill", "win.kill"),
+            ("Pause (STOP)", "win.pause-proc"),
+            ("Resume (CONT)", "win.resume-proc"),
             ("Nice…", "win.renice"),
+            ("CPU affinity…", "win.affinity"),
+            ("Open files…", "win.open-files"),
             ("Details", "win.details"),
         ],
         prepare,
@@ -1620,19 +1673,4 @@ fn nice_top(max: f64) -> f64 {
 
 fn exe_base(exe: &str) -> String {
     exe.rsplit('/').next().unwrap_or("").to_string()
-}
-
-fn cpu_mhz() -> Option<f32> {
-    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    let mut sum = 0.0_f32;
-    let mut n = 0.0_f32;
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("cpu MHz") else { continue };
-        let Some((_, value)) = rest.split_once(':') else { continue };
-        if let Ok(mhz) = value.trim().parse::<f32>() {
-            sum += mhz;
-            n += 1.0;
-        }
-    }
-    (n > 0.0).then_some(sum / n)
 }

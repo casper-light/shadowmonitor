@@ -8,16 +8,18 @@ ShadowMonitor is a system monitor for Arch Linux. It watches processes, CPU, mem
 
 ![ShadowMonitor Performance view](docs/screenshots/performance.png)
 
+![ShadowMonitor Settings view](docs/screenshots/settings.png)
+
 ## Features
 
-- Processes in Apps, List, and Tree views, with search, sort, end, kill, and nice
-- Performance for CPU (per logical processor), memory, disks, network, pressure, battery, GPU, and temperature sensors
-- TCP and UDP connections, and ending the process that owns one
-- systemd system and user services: start, stop, restart
-- XDG autostart apps: enable and disable by writing your user autostart file
-- History for the last 1, 5, 15, or 30 minutes, including the busiest processes at a moment
-- Find which processes have a file open or mapped
-- `--dump` prints one sample without opening a window
+- **Processes:** Apps, List, and Tree views with search, sorting on every column (including Network and GPU), optional accurate **PSS** memory (`smaps_rollup`), end/kill, pause/resume (`SIGSTOP`/`SIGCONT`), nice, **CPU affinity**, and per-process open file inspection
+- **Performance:** Per-core CPU with clocks, governor, cache sizes, temp, and PSI; **Memory breakdown bar** (Used, Buffers, Cached, Slab, Shared) with Swap and zRAM devices; **Disks** with model, NVMe/SSD/HDD type, cumulative totals, and **mounted filesystem usage**; **Network** with link speed, MTU, driver, cumulative totals, and IP addresses; **GPU** with driver, PCI slot, power draw, and per-engine bars; **NPU** (`/sys/class/accel`) when present; **Battery** health, cycle count, voltage, energy Wh, and ETA; **Fans & Sensors** (RPM, temps, voltages, power)
+- **Connections:** TCP and UDP sockets with All / Established / Listening filter and ending the process that owns one
+- **Services & Startup:** systemd system and user units with start, stop, restart, reload, enable, disable, and **journal log viewer**; XDG autostart apps enable/disable
+- **History:** 1, 5, 15, or 30 minute charts with hover inspection of busiest processes and **CSV export**
+- **Components & Users:** Hardware inventory plus per-user process/CPU/memory summary with active session indicator
+- **Settings (persisted):** Dark / Light / Follow system theme, refresh interval (0.5 s / 1 s / 2 s / 5 s), kernel threads toggle, PSS memory toggle, and **Privacy mode** (hides hostname, Wi-Fi SSID, and IP addresses live)
+- **Utilities:** Find which processes have a file open or mapped, plus `--dump` and `--dump --json` CLI output
 
 ## Install on Arch
 
@@ -62,13 +64,14 @@ Samples come from `/proc`, `/sys`, and `systemctl`. History stays in memory for 
 
 ## Architecture
 
-- `src/parse.rs` — pure, I/O-free parsers for `/proc`, `/sys`, `ss`, and DRM `fdinfo`
-- `src/sample.rs` — background sampling thread publishing immutable `Arc` snapshots
-- `src/actions.rs` — PID-start-time-verified signaling, renice, `systemctl`, and open-file lookup
+- `src/parse.rs` — pure, I/O-free parsers for `/proc`, `/sys`, `ss`, `ip`, swaps, mounts, CPU lists, and DRM `fdinfo`
+- `src/sample.rs` — background sampling thread publishing immutable `Arc` snapshots (configurable interval, optional PSS)
+- `src/actions.rs` — PID-start-time-verified signaling, renice, CPU affinity, `systemctl`, `journalctl`, and open-file lookup
+- `src/config.rs` — persistent settings (`~/.config/shadowmonitor/settings.conf`)
 - `src/startup.rs` — XDG autostart discovery and user override writer
 - `src/model.rs` — shared snapshot and history types
 - `src/format.rs` — human-readable sizes, rates, uptime, and timestamps
-- `src/ui/` — GTK4/libadwaita interface, Cairo sparklines, and context menus
+- `src/ui/` — GTK4/libadwaita interface, Cairo sparklines/bars, and context menus
 
 ## License
 

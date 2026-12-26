@@ -21,10 +21,12 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::actions::{self, FileUser};
+use crate::config::{Config, ThemeMode};
 use crate::model::Snapshot;
+use crate::parse::{format_cpulist, parse_cpulist};
 use crate::sample::{self, Control, Slot};
 use connections::ConnectionPage;
-use extra::{AboutPage, ComponentPage, SettingsPage};
+use extra::{AboutPage, ComponentPage, SettingsCallbacks, SettingsPage};
 use history::HistoryPage;
 use performance::PerformancePage;
 use processes::{ProcTarget, ProcessPage};
@@ -41,6 +43,7 @@ struct ActionCtx<'a> {
     processes: &'a Rc<ProcessPage>,
     connections: &'a Rc<ConnectionPage>,
     services: &'a Rc<ServicePage>,
+    history: &'a Rc<HistoryPage>,
     control: &'a Arc<Control>,
     file_hits: &'a FileHits,
 }
@@ -71,26 +74,28 @@ pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id("dev.shadowmonitor.ShadowMonitor")
         .build();
-    app.connect_startup(|_| {
-        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
-    });
     app.connect_activate(build_window);
     app.run()
 }
 
 fn build_window(app: &adw::Application) {
     load_style();
+    let cfg = Rc::new(RefCell::new(Config::load()));
+    let initial = cfg.borrow().clone();
     let slot = Slot::new();
-    let control = Control::new();
+    let control = Control::new(initial.interval_ms, initial.use_pss);
     let _sampler = sample::spawn(Arc::clone(&slot), Arc::clone(&control));
 
     let processes = Rc::new(ProcessPage::new());
+    processes.set_kernel(initial.show_kernel);
+    processes.set_use_pss(initial.use_pss);
+    processes.set_privacy(initial.privacy_mode);
     let performance = Rc::new(PerformancePage::new());
+    performance.set_privacy(initial.privacy_mode);
     let connections = Rc::new(ConnectionPage::new());
     let services = Rc::new(ServicePage::new());
     let history = Rc::new(HistoryPage::new());
-    let components = Rc::new(ComponentPage::new());
-    let settings = SettingsPage::new(&processes);
+    let components = Rc::new(ComponentPage::new(initial.privacy_mode));
     let about = AboutPage::new();
     processes.toolbar.add_css_class("toolbar");
     services.toolbar.set_visible(false);
@@ -108,7 +113,6 @@ fn build_window(app: &adw::Application) {
     stack.add_named(&connections.root, Some("connections"));
     stack.add_named(&history.root, Some("history"));
     stack.add_named(&components.root, Some("components"));
-    stack.add_named(&settings.root, Some("settings"));
     stack.add_named(&about.root, Some("about"));
 
     let search = gtk4::SearchEntry::new();
@@ -252,6 +256,10 @@ fn build_window(app: &adw::Application) {
     service_tools.append(&icon_action("media-playback-start-symbolic", "Start", "win.service-start"));
     service_tools.append(&icon_action("media-playback-stop-symbolic", "Stop", "win.service-stop"));
     service_tools.append(&icon_action("object-rotate-right-symbolic", "Restart", "win.service-restart"));
+    service_tools.append(&text_action("Reload", "win.service-reload"));
+    service_tools.append(&text_action("Enable", "win.service-enable"));
+    service_tools.append(&text_action("Disable", "win.service-disable"));
+    service_tools.append(&text_action("Logs", "win.service-logs"));
     services.scope.set_tooltip_text(Some("System or user services"));
     services.scope.set_valign(gtk4::Align::Center);
     services.scope.set_margin_start(4);
@@ -263,6 +271,10 @@ fn build_window(app: &adw::Application) {
     startup_tools.append(&text_action("Disable", "win.startup-disable"));
 
     let connection_tools = tool_row();
+    connections.state_filter.set_tooltip_text(Some("Filter socket state"));
+    connections.state_filter.set_valign(gtk4::Align::Center);
+    connections.toolbar.remove(&connections.state_filter);
+    connection_tools.append(&connections.state_filter);
     connection_tools.append(&text_action("End", "win.end-connection"));
 
     let page_tools = gtk4::Stack::new();
@@ -395,10 +407,118 @@ fn build_window(app: &adw::Application) {
         .height_request(360)
         .build();
     window.add_css_class("sm");
-    window.add_css_class("dark");
     window.set_decorated(false);
     window.add_action(&pause_action);
-    adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+
+    let apply_theme: Rc<dyn Fn(ThemeMode)> = {
+        let window = window.clone();
+        let processes = Rc::clone(&processes);
+        let performance = Rc::clone(&performance);
+        let history = Rc::clone(&history);
+        Rc::new(move |mode: ThemeMode| {
+            let manager = adw::StyleManager::default();
+            let is_dark = match mode {
+                ThemeMode::Dark => {
+                    manager.set_color_scheme(adw::ColorScheme::ForceDark);
+                    true
+                }
+                ThemeMode::Light => {
+                    manager.set_color_scheme(adw::ColorScheme::ForceLight);
+                    false
+                }
+                ThemeMode::System => {
+                    manager.set_color_scheme(adw::ColorScheme::Default);
+                    manager.is_dark()
+                }
+            };
+            if is_dark {
+                window.add_css_class("dark");
+            } else {
+                window.remove_css_class("dark");
+            }
+            processes.set_dark(is_dark);
+            performance.set_dark(is_dark);
+            history.set_dark(is_dark);
+        })
+    };
+    apply_theme(initial.theme);
+    {
+        let cfg_sys = Rc::clone(&cfg);
+        let apply_sys = Rc::clone(&apply_theme);
+        adw::StyleManager::default().connect_dark_notify(move |_| {
+            if cfg_sys.borrow().theme == ThemeMode::System {
+                apply_sys(ThemeMode::System);
+            }
+        });
+    }
+
+    let settings = Rc::new(SettingsPage::new(
+        &initial,
+        &processes,
+        SettingsCallbacks {
+            on_theme: {
+                let cfg = Rc::clone(&cfg);
+                let apply_theme = Rc::clone(&apply_theme);
+                Rc::new(move |mode| {
+                    cfg.borrow_mut().theme = mode;
+                    cfg.borrow().save();
+                    apply_theme(mode);
+                })
+            },
+            on_interval: {
+                let cfg = Rc::clone(&cfg);
+                let control = Arc::clone(&control);
+                let interval = interval.clone();
+                Rc::new(move |ms| {
+                    cfg.borrow_mut().interval_ms = ms;
+                    cfg.borrow().save();
+                    control.set_interval_ms(ms);
+                    interval.set_label(&format_interval(ms));
+                })
+            },
+            on_pss: {
+                let cfg = Rc::clone(&cfg);
+                let control = Arc::clone(&control);
+                let processes = Rc::clone(&processes);
+                Rc::new(move |use_pss| {
+                    cfg.borrow_mut().use_pss = use_pss;
+                    cfg.borrow().save();
+                    control.set_use_pss(use_pss);
+                    processes.set_use_pss(use_pss);
+                })
+            },
+            on_privacy: {
+                let cfg = Rc::clone(&cfg);
+                let processes = Rc::clone(&processes);
+                let performance = Rc::clone(&performance);
+                let components = Rc::clone(&components);
+                Rc::new(move |privacy| {
+                    cfg.borrow_mut().privacy_mode = privacy;
+                    cfg.borrow().save();
+                    processes.set_privacy(privacy);
+                    performance.set_privacy(privacy);
+                    components.set_privacy(privacy);
+                })
+            },
+            on_kernel: {
+                let cfg = Rc::clone(&cfg);
+                Rc::new(move |show| {
+                    cfg.borrow_mut().show_kernel = show;
+                    cfg.borrow().save();
+                })
+            },
+        },
+    ));
+    stack.add_named(&settings.root, Some("settings"));
+    {
+        let settings_sync = Rc::clone(&settings);
+        let cfg_k = Rc::clone(&cfg);
+        processes.on_kernel_changed(move |show| {
+            settings_sync.set_kernel(show);
+            cfg_k.borrow_mut().show_kernel = show;
+            cfg_k.borrow().save();
+        });
+    }
 
     let window_min = window.clone();
     minimize.connect_clicked(move |_| window_min.minimize());
@@ -524,6 +644,7 @@ fn build_window(app: &adw::Application) {
         processes: &processes,
         connections: &connections,
         services: &services,
+        history: &history,
         control: &control,
         file_hits: &file_hits,
     });
@@ -531,6 +652,7 @@ fn build_window(app: &adw::Application) {
     let seen = Rc::new(Cell::new(0u64));
     let tick_slot = Arc::clone(&slot);
     let tick_paused = Rc::clone(&paused);
+    let tick_cfg = Rc::clone(&cfg);
     let tick_processes = Rc::clone(&processes);
     let tick_performance = Rc::clone(&performance);
     let tick_connections = Rc::clone(&connections);
@@ -564,7 +686,7 @@ fn build_window(app: &adw::Application) {
                 tick_services.update(&published.snap);
                 tick_history.update(&published.hist);
                 tick_components.update(&published.snap);
-                paint_status(&published.snap, &status_labels);
+                paint_status(&published.snap, &status_labels, tick_cfg.borrow().interval_ms);
             } else if tick_paused.get() {
                 tick_interval.set_label("Updates paused");
             }
@@ -595,6 +717,7 @@ fn install_actions(ctx: ActionCtx<'_>) {
         processes,
         connections,
         services,
+        history,
         control,
         file_hits,
     } = ctx;
@@ -652,6 +775,79 @@ fn install_actions(ctx: ActionCtx<'_>) {
     renice.connect_activate(move |_, _| show_renice(&renice_window, &renice_page.selected(), &renice_control));
     window.add_action(&renice);
 
+    for (name, sig, verb) in [
+        ("pause-proc", libc::SIGSTOP, "paused"),
+        ("resume-proc", libc::SIGCONT, "resumed"),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        let page = Rc::clone(processes);
+        let parent = window.clone();
+        let ov = overlay.clone();
+        let ctrl = Arc::clone(control);
+        action.connect_activate(move |_, _| {
+            let targets = page.selected();
+            if targets.is_empty() {
+                inform(&parent, "Select a process first.");
+                return;
+            }
+            let mut errors = Vec::new();
+            for t in &targets {
+                if let Err(err) = actions::signal_if_same_process(t.pid, t.start_ticks, sig) {
+                    errors.push(format!("{}: {err}", t.name));
+                }
+            }
+            ctrl.poke();
+            if errors.is_empty() {
+                toast(&ov, &format!("{} {verb}", targets[0].name));
+            } else {
+                inform(&parent, &errors.join("\n"));
+            }
+        });
+        window.add_action(&action);
+    }
+
+    let affinity = gio::SimpleAction::new("affinity", None);
+    let aff_page = Rc::clone(processes);
+    let aff_window = window.clone();
+    let aff_control = Arc::clone(control);
+    affinity.connect_activate(move |_, _| show_affinity(&aff_window, &aff_page.selected(), &aff_control));
+    window.add_action(&affinity);
+
+    let open_files = gio::SimpleAction::new("open-files", None);
+    let of_page = Rc::clone(processes);
+    let of_window = window.clone();
+    open_files.connect_activate(move |_, _| show_open_files(&of_window, &of_page.selected()));
+    window.add_action(&open_files);
+
+    let export_csv = gio::SimpleAction::new("export-csv", None);
+    let csv_history = Rc::clone(history);
+    let csv_window = window.clone();
+    let csv_overlay = overlay.clone();
+    export_csv.connect_activate(move |_, _| {
+        let data = csv_history.export_csv();
+        let dialog = gtk4::FileDialog::builder()
+            .title("Export history as CSV")
+            .initial_name("shadowmonitor-history.csv")
+            .modal(true)
+            .build();
+        let parent = csv_window.clone();
+        let ov = csv_overlay.clone();
+        dialog.save(Some(&csv_window), None::<&gio::Cancellable>, move |result| {
+            let Ok(file) = result else {
+                return;
+            };
+            let Some(path) = file.path() else {
+                inform(&parent, "That location has no local path.");
+                return;
+            };
+            match std::fs::write(&path, data) {
+                Ok(()) => toast(&ov, &format!("Saved {}", path.display())),
+                Err(err) => inform(&parent, &err.to_string()),
+            }
+        });
+    });
+    window.add_action(&export_csv);
+
     let end_conn = gio::SimpleAction::new("end-connection", None);
     let end_conn_page = Rc::clone(connections);
     let end_conn_window = window.clone();
@@ -680,6 +876,9 @@ fn install_actions(ctx: ActionCtx<'_>) {
         ("service-start", "start"),
         ("service-stop", "stop"),
         ("service-restart", "restart"),
+        ("service-reload", "reload"),
+        ("service-enable", "enable"),
+        ("service-disable", "disable"),
     ] {
         let action = gio::SimpleAction::new(name, None);
         let page = Rc::clone(services);
@@ -689,7 +888,7 @@ fn install_actions(ctx: ActionCtx<'_>) {
         let verb = verb.to_string();
         action.connect_activate(move |_, _| {
             if *page.showing_startup.borrow() {
-                inform(&parent, "Switch to Services to start, stop, or restart a unit.");
+                inform(&parent, "Switch to Services to manage a unit.");
                 return;
             }
             let Some((unit, user_unit)) = page.selected_service() else {
@@ -706,6 +905,26 @@ fn install_actions(ctx: ActionCtx<'_>) {
         });
         window.add_action(&action);
     }
+
+    let svc_logs = gio::SimpleAction::new("service-logs", None);
+    let logs_page = Rc::clone(services);
+    let logs_window = window.clone();
+    svc_logs.connect_activate(move |_, _| {
+        if *logs_page.showing_startup.borrow() {
+            inform(&logs_window, "Switch to Services to inspect unit logs.");
+            return;
+        }
+        let Some((unit, user_unit)) = logs_page.selected_service() else {
+            inform(&logs_window, "Select a service first.");
+            return;
+        };
+        let text = match actions::service_logs(user_unit, &unit, 150) {
+            Ok(out) => out,
+            Err(err) => err,
+        };
+        show_text_dialog(&logs_window, &format!("Logs: {unit}"), &text, 820, 500);
+    });
+    window.add_action(&svc_logs);
 
     let enable = gio::SimpleAction::new("startup-enable", None);
     let enable_page = Rc::clone(services);
@@ -839,14 +1058,24 @@ fn stat_label(text: &str) -> gtk4::Label {
     label
 }
 
-fn paint_status(snap: &Snapshot, labels: &StatusLabels) {
+fn format_interval(ms: u64) -> String {
+    if ms < 1000 {
+        format!("Updates every {:.1} s", ms as f64 / 1000.0)
+    } else if ms % 1000 == 0 {
+        format!("Updates every {} s", ms / 1000)
+    } else {
+        format!("Updates every {:.1} s", ms as f64 / 1000.0)
+    }
+}
+
+fn paint_status(snap: &Snapshot, labels: &StatusLabels, interval_ms: u64) {
     let thread_count: i64 = snap.processes.iter().map(|row| i64::from(row.threads)).sum();
     labels.threads.set_label(&format!("Threads {thread_count}"));
     labels.fds.set_label(&format!("FDs {}", snap.open_fds));
     labels.cached.set_label(&format!("Cached {}", crate::format::bytes(snap.mem_cached)));
     labels.swap.set_label(&format!("Swap {}", crate::format::bytes(snap.swap_used)));
     labels.up.set_label(&format!("Up time {}", crate::format::uptime(snap.uptime_secs)));
-    labels.interval.set_label("Updates every 1 s");
+    labels.interval.set_label(&format_interval(interval_ms));
     let administrator = snap.my_uid == 0;
     labels.role.set_label(if administrator { "Administrator" } else { "Standard user" });
     labels.role.set_tooltip_text(Some(if administrator {
@@ -1029,6 +1258,89 @@ fn present_file_users(parent: &adw::ApplicationWindow, result: Result<Vec<FileUs
     dialog.set_child(Some(&scroll));
     dialog.set_content_width(720);
     dialog.set_content_height(460);
+    dialog.present(Some(parent));
+}
+
+fn show_affinity(parent: &adw::ApplicationWindow, targets: &[ProcTarget], control: &Arc<Control>) {
+    let Some(target) = targets.first() else {
+        inform(parent, "Select a process first.");
+        return;
+    };
+    let current = actions::read_affinity(target.pid)
+        .map(|cpus| format_cpulist(&cpus))
+        .unwrap_or_default();
+    let entry = gtk4::Entry::new();
+    entry.set_text(&current);
+    entry.set_hexpand(true);
+    entry.set_placeholder_text(Some("e.g. 0-3 or 0,2,4"));
+    let apply = gtk4::Button::with_label("Apply");
+    apply.add_css_class("suggested-action");
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    row.set_margin_top(16);
+    row.set_margin_bottom(16);
+    row.set_margin_start(16);
+    row.set_margin_end(16);
+    row.append(&gtk4::Label::new(Some("CPUs")));
+    row.append(&entry);
+    row.append(&apply);
+    let dialog = adw::Dialog::new();
+    dialog.set_title(&format!("CPU affinity — {}", target.name));
+    dialog.set_child(Some(&row));
+    dialog.set_content_width(380);
+    let target = target.clone();
+    let parent_err = parent.clone();
+    let control = Arc::clone(control);
+    let dialog_apply = dialog.clone();
+    apply.connect_clicked(move |_| {
+        match parse_cpulist(&entry.text()) {
+            Ok(cpus) => {
+                if let Err(err) = actions::set_affinity_if_same_process(target.pid, target.start_ticks, &cpus) {
+                    dialog_apply.close();
+                    inform(&parent_err, &err);
+                } else {
+                    control.poke();
+                    dialog_apply.close();
+                }
+            }
+            Err(err) => {
+                inform(&parent_err, &err);
+            }
+        }
+    });
+    dialog.present(Some(parent));
+}
+
+fn show_open_files(parent: &adw::ApplicationWindow, targets: &[ProcTarget]) {
+    let Some(target) = targets.first() else {
+        inform(parent, "Select a process first.");
+        return;
+    };
+    let text = match actions::process_open_files(target.pid, 200) {
+        Ok(items) if items.is_empty() => "No readable open file descriptors.".to_string(),
+        Ok(items) => format!("{} descriptors shown\n\n{}", items.len(), items.join("\n")),
+        Err(err) => err,
+    };
+    show_text_dialog(parent, &format!("Open files — {} ({})", target.name, target.pid), &text, 740, 460);
+}
+
+fn show_text_dialog(parent: &adw::ApplicationWindow, title: &str, text: &str, width: i32, height: i32) {
+    let label = gtk4::Label::new(Some(text));
+    label.set_selectable(true);
+    label.set_xalign(0.0);
+    label.set_yalign(0.0);
+    label.add_css_class("monospace");
+    label.set_margin_top(10);
+    label.set_margin_bottom(10);
+    label.set_margin_start(12);
+    label.set_margin_end(12);
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_child(Some(&label));
+    scroll.set_min_content_height(260);
+    let dialog = adw::Dialog::new();
+    dialog.set_title(title);
+    dialog.set_child(Some(&scroll));
+    dialog.set_content_width(width);
+    dialog.set_content_height(height);
     dialog.present(Some(parent));
 }
 
