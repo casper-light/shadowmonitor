@@ -2,6 +2,12 @@
 
 ShadowMonitor is a system monitor for Arch Linux. It watches processes, CPU, memory, disks, network, temperatures, connections, systemd services, and startup apps, and keeps about 30 minutes of samples on screen. Process actions check that the PID still belongs to the process you selected.
 
+## Screenshots
+
+![ShadowMonitor Processes view](docs/screenshots/processes.png)
+
+![ShadowMonitor Performance view](docs/screenshots/performance.png)
+
 ## Features
 
 - Processes in Apps, List, and Tree views, with search, sort, end, kill, and nice
